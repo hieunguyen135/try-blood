@@ -1,0 +1,116 @@
+namespace tryblood
+
+pub struct Options {
+    pub cd_fd: i32 = -1
+    pub root: str = ""
+    pub args: Vec<str> = []
+    pub keys: Option<str> = .None
+    pub snapshot: bool = false
+    pub color: bool = true
+    pub help: bool = false
+    pub version: bool = false
+    pub error: str = ""
+}
+
+pub fn options(args: Vec<str>) -> Options {
+    let opts = Options {}
+    let parse = true
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !parse {
+            opts.args.push(arg.clone())
+        } else if arg == "--" {
+            parse = false
+        } else if arg == "--version" || arg == "-v" {
+            opts.version = true
+        } else if arg == "--help" || arg == "-h" {
+            opts.help = true
+        } else if arg == "--and-exit" {
+            opts.snapshot = true
+        } else if arg == "--no-colors" {
+            opts.color = false
+        } else if arg.starts_with("--cd-fd=") || arg == "--cd-fd" {
+            let number = if arg == "--cd-fd" {
+                i += 1
+                args.get(i - 1) ?? ""
+            } else { arg[8..arg.len()].clone() }
+            let fd = std.num.parse_u64(number) ?? 0
+            if opts.cd_fd >= 0 || fd < 3 || fd > 2147483647 {
+                opts.error = "Expected one --cd-fd=N with N >= 3"
+                return opts
+            }
+            opts.cd_fd = fd.to_i32()
+        } else if arg == "--path" || arg == "--and-keys" {
+            if i == args.len() {
+                opts.error = "$arg requires a value"
+                return opts
+            }
+            if arg == "--path" { opts.root = args[i].clone() }
+            else { opts.keys = .Some(args[i].clone()) }
+            i += 1
+        } else if arg.starts_with("--path=") {
+            opts.root = arg[7..arg.len()].clone()
+        } else if arg.starts_with("--and-keys=") {
+            opts.keys = .Some(arg[11..arg.len()].clone())
+        } else {
+            opts.args.push(arg.clone())
+        }
+    }
+    opts
+}
+
+pub fn normalize(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let separator = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_space(b) || b == '-' {
+            separator = !out.is_empty()
+        } else if std.text.is_ascii_alnum(b) || b == '.' || b == '_' {
+            if separator { out.push_byte('-') }
+            separator = false
+            out.push_byte(b)
+        } else { return "" }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn remote(arg: str) -> bool {
+    arg.starts_with("https://") || arg.starts_with("http://") || arg.starts_with("git@") ||
+    arg.starts_with("ssh://") || arg.starts_with("git://") || arg.starts_with("file://") ||
+    (arg.contains("@") && arg.contains(":"))
+}
+
+test "global options interleave with commands, -- protects query" {
+    let opts = options(["exec", "--path=/tmp/tries", "cd", "--and-keys", "DOWN,ENTER", "--", "-v"])
+    assert opts.root == "/tmp/tries"
+    assert (opts.keys ?? "") == "DOWN,ENTER"
+    assert opts.args[2] == "-v"
+    assert !opts.version
+    assert !options(["--path"]).error.is_empty()
+}
+
+test "creation uses a single, safe suffix" {
+    assert normalize(" --Hello   world--2.0- ") == "Hello-world-2.0"
+    assert normalize("../escape") == ""
+    assert normalize("- -") == ""
+}
+
+// Advance the numeric tail, preserving the date and stem. An unnumbered
+// workspace counts as the first version. Never wrap a user-supplied number.
+pub fn next_version(name: str) -> str {
+    let end = name.len()
+    while end > 0 && std.text.is_ascii_digit(name.byte(end - 1)) { end -= 1 }
+    let number = std.num.parse_u64(name[end..name.len()]) ?? std.u64.MAX
+    if number == std.u64.MAX { return "$name-2" }
+    "${name[0..end]}${number + 1}"
+}
+
+test "collision suffixes advance without wrapping" {
+    assert next_version("trial") == "trial-2"
+    assert next_version("trial9") == "trial10"
+    assert next_version("trial-2") == "trial-3"
+    assert next_version("18446744073709551615") == "18446744073709551615-2"
+}

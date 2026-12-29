@@ -1,0 +1,143 @@
+namespace tryblood
+
+priv struct Session {
+    state: Picker
+    entries: Vec<Entry>
+    hits: Vec<Hit>
+    now: u64
+    confirming: bool = false
+}
+
+priv fn dispatch(mut s: Session, key: str, rows: u64) -> Action {
+    let before = s.state.query.clone()
+    let action = press(mut s.state, s.entries, s.hits, key, rows)
+    if s.confirming && action is .Continue && !in_dialog(s.state) { return .Cancel }
+    if before != s.state.query { s.hits = rank(s.entries, s.state.query, s.now) }
+    action
+}
+
+priv fn frame(s: Session, opts: Options, cols: u64, rows: u64) -> str {
+    render(s.state, s.entries, s.hits, s.now, cols, rows, opts.color)
+}
+
+priv fn dimension(key: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let size = std.num.parse_u64(std.sys.Env.var(key) ?? "") ?? fallback
+    std.num.clamp(size, 1, 1000)
+}
+
+priv fn playback(mut s: Session, opts: Options) -> Action needs { std.sys.Stdio, std.sys.Env } {
+    let cols = dimension("TRY_WIDTH", 80)
+    let rows = dimension("TRY_HEIGHT", 24)
+    if opts.keys is .Some(spec) {
+        for key in injected(spec) {
+            let was_dialog = in_dialog(s.state)
+            let action = dispatch(mut s, key, rows)
+            if !was_dialog && in_dialog(s.state) && !opts.snapshot {
+                std.sys.Stdio.eprintln(frame(s, opts, cols, rows))
+            }
+            if !(action is .Continue) { return action }
+        }
+    }
+    if opts.snapshot {
+        // A captured ANSI snapshot is a standalone frame for replay. Never
+        // move a live terminal to absolute home, including --and-exit on a tty.
+        let home = if opts.color && !std.sys.Stdio.is_tty(2) { "\x1b[H" } else { "" }
+        std.sys.Stdio.eprintln("$home${frame(s, opts, cols, rows)}")
+    }
+    .Cancel
+}
+
+// Stay on the main screen. Each paint starts and finishes at the first
+// column of the first picker line, even when the terminal scrolls up.
+priv fn inline_frame(body: str, rows: u64) -> str {
+    let out = "\r\x1b[?25l\x1b[J"
+    let count: u64 = 0
+    for line in body.lines() {
+        if count == rows { break }
+        if count > 0 { out.push("\r\n") }
+        out.push(line)
+        count += 1
+    }
+    out.push("\r")
+    if count > 1 { out.push("\x1b[${count - 1}A") }
+    out
+}
+
+priv fn restore(move console: Console) needs { std.sys.Fs, TerminalHost } {
+    std.sys.Fs.write_all(console.fd, "\r\x1b[J\x1b[0m\x1b[?2004l\x1b[?25h") ?? ()
+    TerminalHost.close(move console)
+}
+
+priv fn interact(mut s: Session, opts: Options) -> Action needs { std.sys.Fs, TerminalHost } fails { std.sys.IoError } {
+    let console = TerminalHost.open()?
+    defer restore(move console)
+    std.sys.Fs.write_all(console.fd, "\x1b[?2004h")?
+    let pasting = false
+    let buf = std.bytes.Bytes.new()
+    let dirty = true
+    let cols: u64 = 0
+    let rows: u64 = 0
+    while true {
+        let size = TerminalHost.size(console.fd)?
+        let width = std.num.clamp(size.cols.to_u64(), 1, 1000)
+        // Keep room above the picker for the command and surrounding context.
+        let height = std.num.clamp(size.rows.to_u64().saturating_sub(1), 1, 16)
+        if dirty || cols != width || rows != height {
+            cols = width
+            rows = height
+            std.sys.Fs.write_all(console.fd, inline_frame(frame(s, opts, cols, rows), rows))?
+            dirty = false
+        }
+        // A lone escape needs a short ambiguity timeout. Otherwise wake
+        // periodically to notice resize and termination without busy waiting.
+        let timeout: i32 = if buf.is_empty() { 150 } else { 35 }
+        let ready = TerminalHost.wait(mut console.driver, timeout)?
+        if ready < 0 { return .Cancel }
+        if ready > 0 {
+            if std.sys.Fs.read_some_max(console.fd, mut buf, 4096)? == 0 { return .Cancel }
+        }
+        let i: u64 = 0
+        while i < buf.len() {
+            let (key, used) = decode_key(buf, i, ready == 0)
+            if used == 0 { break }
+            i += used
+            if key.is_empty() { continue }
+            if key == "PASTE-BEGIN" { pasting = true; continue }
+            if key == "PASTE-END" { pasting = false; continue }
+            // Pasted line breaks and controls must never submit a selection.
+            if pasting && std.text.next_grapheme(key, 0) != key.len() { continue }
+            let action = dispatch(mut s, key, rows)
+            if !(action is .Continue) { return action }
+            dirty = true
+        }
+        if i > 0 {
+            let tail = std.bytes.Bytes.new()
+            for j in i..buf.len() { tail.push_byte(buf.byte(j)) }
+            buf = tail
+        }
+    }
+    .Cancel
+}
+
+pub fn select_workspace(opts: Options, query: str, today: str, now: u64) -> Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, TerminalHost, Files } fails { std.sys.IoError } {
+    let state = picker(query)
+    state.today = today.clone()
+    let entries = scan(opts.root)?
+    let hits = rank(entries, query, now)
+    let s = Session { state, entries, hits, now }
+    if opts.snapshot || opts.keys.is_some() { return playback(mut s, opts) }
+    interact(mut s, opts)?
+}
+
+test "inline repaint returns to its origin without switching buffers" {
+    let screen = inline_frame("a\nb\nc", 2)
+    assert screen.ends_with("a\r\nb\r\x1b[1A")
+    assert !screen.contains("1049")
+}
+
+pub fn confirm_removal(opts: Options, name: str) -> Action
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, TerminalHost } fails { std.sys.IoError } {
+    let s = Session { state: removal_prompt(name), entries: [], hits: [], now: 0, confirming: true }
+    if opts.snapshot || opts.keys.is_some() { return playback(mut s, opts) }
+    interact(mut s, opts)?
+}

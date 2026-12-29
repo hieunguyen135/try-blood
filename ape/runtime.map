@@ -1,0 +1,7 @@
+syscall blood_syscall
+mmap blood_mmap
+clock_gettime blood_clock_gettime
+sigaction blood_sigaction
+sigaltstack blood_sigaltstack
+sigprocmask blood_sigprocmask
+localtime_r blood_localtime_r

@@ -1,0 +1,206 @@
+namespace tryblood
+
+// Bounded model checks, not sampling. Enumerate legal source states directly
+// (including marks hidden by filtering), then run the real transition. One
+// visible row makes every change of selection a scroll. Entries are in the
+// opposite order to the initial ranking; filtering by 'a' reverses it again.
+priv fn model_entries() -> Vec<Entry> {
+    [Entry { name: "2025-01-01-ab", modified: 0 }, Entry { name: "a", modified: 1 }]
+}
+
+priv fn check_frozen(before: Picker, after: Picker) {
+    assert after.query == before.query && after.cursor == before.cursor
+    assert after.selected == before.selected && after.offset == before.offset
+    assert after.marked.len() == before.marked.len()
+    for name in before.marked.items_view() { assert after.marked.contains(name) }
+}
+
+// Every reachable prompt in the product below must be escapable without
+// changing the underlying browser, even after typing a valid confirmation.
+// Withdraw all hits during the dialog: authority is the original snapshot.
+priv fn check_prompt(opened: Picker, entries: Vec<Entry>, visible: Vec<str>, old: str) {
+    let state = opened.clone()
+    let prefix = if old.is_empty() { "" } else if old == "a" { "2026-02-02-" } else { "2025-01-01-" }
+    assert state.draft == prefix && state.caret == prefix.len()
+    if old.is_empty() {
+        let .Confirm(names) = opened.dialog else { assert false; return }
+        assert !visible.is_empty() && names == visible
+    } else {
+        let .Rename(name) = opened.dialog else { assert false; return }
+        assert name == old
+    }
+    // Empty confirmation, unchanged date prefix, or date an undated entry.
+    let immediate = opened.clone()
+    let submit = press(mut immediate, entries, [], "ENTER", 8)
+    check_frozen(opened, immediate)
+    assert !in_dialog(immediate)
+    if old == "a" {
+        let .Rename(source, target) = submit else { assert false; return }
+        assert source == "a" && target == "2026-02-02-a"
+    } else { assert submit is .Continue }
+    for key in ["CTRL-D", "CTRL-R", "DOWN", "Y", "E", "S"] {
+        assert press(mut state, entries, [], key, 8) is .Continue
+        check_frozen(opened, state)
+        assert in_dialog(state)
+    }
+    assert state.draft == "${prefix}YES"
+    for key in ["ESC", "CTRL-C", "ENTER", "CTRL-M"] {
+        let next = state.clone()
+        let action = press(mut next, entries, [], key, 8)
+        check_frozen(opened, next)
+        assert !in_dialog(next)
+        if key == "ESC" || key == "CTRL-C" {
+            assert action is .Continue
+        } else if old.is_empty() {
+            let .Delete(names) = action else { assert false; return }
+            assert names == visible
+        } else {
+            let .Rename(source, target) = action else { assert false; return }
+            assert source == old && target == "${prefix}YES"
+        }
+    }
+}
+
+priv fn check_browser(before: Picker, entries: Vec<Entry>, hits: Vec<Hit>, key: str) {
+    let next = before.clone()
+    let action = press(mut next, entries, hits, key, 8)
+    let i = before.selected
+    let selected = if i < hits.len() { entries[hits[i].index].name.clone() } else { "" }
+    let cancel = key == "ESC" || key == "CTRL-C"
+    let enter = key == "ENTER" || key == "CTRL-M"
+    let marked = before.marked.len() > 0
+    for entry in entries {
+        let toggle = key == "CTRL-D" && entry.name == selected
+        let expected = !cancel && (before.marked.contains(entry.name) != toggle)
+        assert next.marked.contains(entry.name) == expected
+    }
+    assert next.marked.len() <= entries.len()
+    for name in next.marked.items_view() { assert name == entries[0].name || name == entries[1].name }
+    // The query domain here is empty or one ASCII byte.
+    let at = before.cursor
+    let end = before.query.len()
+    let edited = next.query != before.query
+    match key {
+        "LEFT" => { assert !edited && next.cursor == 0 }
+        "RIGHT" => { assert !edited && next.cursor == end }
+        "BACKSPACE" | "CTRL-U" => { assert next.query == before.query[at..end] && next.cursor == 0 }
+        "a" | "b" | "x" | "SPACE" => {
+            let ch = if key == "SPACE" { " " } else { key.clone() }
+            assert next.query == "${before.query[0..at]}$ch${before.query[at..end]}"
+            assert next.cursor == at + 1
+        }
+        _ => { assert !edited && next.cursor == at }
+    }
+    let count = if edited { rank(entries, next.query, 1).len() } else { hits.len() }
+    let last = if next.query.is_empty() { count.saturating_sub(1) } else { count }
+    assert next.cursor <= next.query.len()
+    assert next.selected <= last && next.offset == next.selected
+    let expected = if edited { 0 } else if key == "DOWN" { std.num.min(i + 1, last) }
+        else if key == "UP" { i.saturating_sub(1) } else { i }
+    assert next.selected == expected
+    if enter && marked {
+        let visible: Vec<str> = []
+        for hit in hits {
+            let name = entries[hit.index].name
+            if before.marked.contains(name) { visible.push(name.clone()) }
+        }
+        assert action is .Continue
+        if visible.is_empty() { assert !in_dialog(next) }
+        else { check_prompt(next, entries, visible, "") }
+    } else if key == "CTRL-R" && !selected.is_empty() {
+        assert action is .Continue
+        check_prompt(next, entries, [], selected)
+    } else {
+        assert !in_dialog(next)
+        if cancel && !marked { assert action is .Cancel }
+        else if enter && !selected.is_empty() {
+            let .Enter(name) = action else { assert false; return }
+            assert name == selected
+        } else if enter && before.query.trim().is_empty() { assert action is .Cancel }
+        else if enter {
+            let .Create(name) = action else { assert false; return }
+            assert name == before.query
+        } else { assert action is .Continue }
+    }
+}
+
+test "bounded picker: all selections, cursors, mark subsets and prompt snapshots" {
+    let entries = model_entries()
+    let keys = ["UP", "DOWN", "LEFT", "RIGHT", "BACKSPACE", "CTRL-U", "a", "b", "x", "SPACE",
+        "CTRL-R", "CTRL-D", "ESC", "CTRL-C", "ENTER", "CTRL-M"]
+    let edges: u64 = 0
+    for query in ["", "a", "b", "x", " "] {
+        let hits = rank(entries, query, 1)
+        let rows = if query.is_empty() { hits.len() } else { hits.len() + 1 }
+        // No catalog: selection zero is also the sentinel for no rows.
+        for cursor in 0..=query.len() {
+            let empty = Picker { query: query.clone(), cursor }
+            for key in keys {
+                check_browser(empty, [], [], key)
+                edges += 1
+            }
+        }
+        for selected in 0..rows {
+            for cursor in 0..=query.len() {
+                for mask in 0..4 {
+                    // Stale confirmation text must never authorize a new operation.
+                    let state = Picker { query: query.clone(), cursor, selected, offset: selected,
+                        today: "2026-02-02", draft: "YES", caret: 3 }
+                    if mask % 2 == 1 { let _ = state.marked.insert(entries[0].name.clone()) }
+                    if mask >= 2 { let _ = state.marked.insert(entries[1].name.clone()) }
+                    for key in keys {
+                        check_browser(state, entries, hits, key)
+                        edges += 1
+                    }
+                }
+            }
+        }
+    }
+    assert edges == 1168 // (64 two-entry + 9 empty-catalog states) x 16 keys
+}
+
+// At EVERY prefix of the bounded edit tree, check both submission keys.
+// Keep an independent ASCII end-edit oracle, not the picker's draft.
+priv fn check_edits(state: Picker, entries: Vec<Entry>, keys: Vec<str>, text: str, depth: u64, deleting: bool) -> u64 {
+    assert state.draft == text && state.caret == text.len()
+    for key in ["CTRL-M", "ENTER", "ESC", "CTRL-C"] {
+        let next = state.clone()
+        let action = press(mut next, entries, [], key, 8)
+        assert !in_dialog(next)
+        check_frozen(state, next)
+        let target = text.trim().replace(" ", "-")
+        if key == "ESC" || key == "CTRL-C" {
+            assert action is .Continue
+        } else if deleting && text == "YES" {
+            let .Delete(names) = action else { assert false; return 0 }
+            assert names == ["a"]
+        } else if deleting || target.is_empty() || target.contains("/") || target == "." || target == ".." || target == "a" {
+            assert action is .Continue
+        } else {
+            let .Rename(old, name) = action else { assert false; return 0 }
+            assert old == "a" && name == target
+        }
+    }
+    let prefixes: u64 = 1
+    if depth > 0 {
+        for key in keys {
+            let next = state.clone()
+            assert press(mut next, entries, [], key, 8) is .Continue
+            assert in_dialog(next)
+            check_frozen(state, next)
+            let draft = if key == "BACKSPACE" { text[0..text.len().saturating_sub(1)].clone() }
+                else if key == "SPACE" { "$text " } else { "$text$key" }
+            prefixes += check_edits(next, entries, keys, draft, depth - 1, deleting)
+        }
+    }
+    prefixes
+}
+
+test "bounded picker: exact deletion and safe rename at every edit prefix" {
+    let entries = model_entries()
+    let confirm = removal_prompt("a")
+    assert check_edits(confirm, entries, ["Y", "E", "S", "y", "SPACE", "BACKSPACE"], "", 4, true) == 1555
+    let rename = picker("")
+    assert press(mut rename, entries, rank(entries, "", 1), "CTRL-R", 8) is .Continue
+    assert check_edits(rename, entries, [".", "/", "a", "x", "SPACE", "BACKSPACE"], "", 3, false) == 259
+}

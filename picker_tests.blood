@@ -1,0 +1,104 @@
+namespace tryblood
+
+priv fn picker_entries() -> Vec<Entry> {
+    [Entry { name: "2025-11-01-alpha", modified: 100 }, Entry { name: "beta", modified: 100 }]
+}
+
+priv fn picker_hits() -> Vec<Hit> {
+    [Hit { index: 1, positions: [1], score: 3.22 }, Hit { index: 0, positions: [11], score: 2.0 }]
+}
+
+priv fn type_keys(mut state: Picker, keys: Vec<str>) -> Action {
+    let entries = picker_entries()
+    let hits = picker_hits()
+    for key in keys {
+        let action = press(mut state, entries, hits, key, 8)
+        if !(action is .Continue) { return action }
+    }
+    .Continue
+}
+
+test "picker edits graphemes and words in the middle of text" {
+    let state = picker("a🌑éz")
+    let _ = type_keys(mut state, ["LEFT", "BACKSPACE", "CTRL-B", "DELETE", "中"])
+    assert state.query == "a中z"
+    let _ = type_keys(mut state, ["CTRL-W", "t", " ", "u", "CTRL-U"])
+    assert state.query == "z"
+    let _ = type_keys(mut state, ["CTRL-K", "TAB", "CTRL-Q"])
+    assert state.query == ""
+}
+
+test "picker scrolls over ranked hits and last creation row" {
+    let state = picker("a")
+    state.today = "2025-10-10"
+    let _ = type_keys(mut state, ["UP", "DOWN", "DOWN", "DOWN"])
+    let frame = render(state, picker_entries(), picker_hits(), 100, 80, 8, false)
+    assert frame.contains("→ 📂 Create new: 2025-10-10-a")
+    assert !frame.contains("beta")
+    let .Create(query) = type_keys(mut state, ["ENTER"]) else {
+        assert false
+        return
+    }
+    assert query == "a"
+    let .Enter(name) = type_keys(mut state, ["CTRL-P", "ENTER"]) else {
+        assert false
+        return
+    }
+    assert name == "2025-11-01-alpha"
+}
+
+test "picker requires exact confirmation and deletes visible marks only" {
+    let state = picker("")
+    let _ = type_keys(mut state, ["CTRL-D", "DOWN", "CTRL-D", "ENTER"])
+    assert in_dialog(state)
+    assert render(state, picker_entries(), picker_hits(), 100, 80, 24, false).contains("Delete 2 directories?")
+    assert type_keys(mut state, ["y", "e", "s", "ENTER"]) is .Continue
+    assert !in_dialog(state)
+    let _ = press(mut state, picker_entries(), picker_hits().slice(0, 1), "ENTER", 24)
+    let .Delete(names) = type_keys(mut state, ["Y", "E", "S", "ENTER"]) else {
+        assert false
+        return
+    }
+    assert names.len() == 1 && names[0] == "beta"
+}
+
+test "picker cancels dialog and marks before canceling selection" {
+    let state = picker("")
+    assert type_keys(mut state, ["CTRL-D", "ENTER", "ESC", "ESC"]) is .Continue
+    assert type_keys(mut state, ["ESC"]) is .Cancel
+}
+
+test "picker rename preserves dates and rejects traversal and collisions" {
+    let state = picker("")
+    state.today = "2025-11-02"
+    assert type_keys(mut state, ["DOWN", "CTRL-R", "ENTER"]) is .Continue
+    assert type_keys(mut state, ["CTRL-R", "/", "ENTER"]) is .Continue
+    assert type_keys(mut state, ["CTRL-R", "CTRL-U", "b", "e", "t", "a", "ENTER"]) is .Continue
+    let .Rename(old, name) = type_keys(mut state, ["CTRL-R", "n", " ", "x", "ENTER"]) else {
+        assert false
+        return
+    }
+    assert old == "2025-11-01-alpha" && name == "2025-11-01-n-x"
+    let .Rename(_, other) = type_keys(mut state, ["UP", "CTRL-R", "x", "ENTER"]) else {
+        assert false
+        return
+    }
+    assert other == "2025-11-02-x"
+}
+
+test "picker clips to cell boundaries and emits only safe lines" {
+    let state = picker("a")
+    let hits = picker_hits()
+    let frame = render(state, picker_entries(), hits, 100, 70, 24, false)
+    assert frame.contains("→ 📁 beta") && frame.contains(", 3.2")
+    assert !frame.ends_with("\n") && !frame.contains("\x1b")
+    let styled = render(state, picker_entries(), hits, 100, 70, 24, true)
+    assert styled.contains("\x1b[38;5;11me") && !styled.contains("\x1b[?1049")
+    let entries: Vec<Entry> = [Entry { name: "中🌘中中中", modified: 100 }, Entry { name: "\n\x1b[2J", modified: 100 }]
+    for width in 1..25 {
+        let view_text = render(state, entries, hits, 100, width, 10, false)
+        assert !view_text.contains("\x1b")
+        assert view_text.lines().len() <= 10
+        for line in view_text.lines() { assert std.text.str_width(line) <= width }
+    }
+}

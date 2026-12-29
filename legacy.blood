@@ -1,0 +1,145 @@
+namespace tryblood
+
+// `exec` historically treated the new subcommand names as picker queries.
+// Keep stdout script-only even for e.g. `exec list`: a filename is not code.
+pub fn legacy_args(args: Vec<str>) -> Vec<str> needs { Files } fails { std.sys.IoError } {
+    let cmd = args.get(1) ?? ""
+    if cmd == "list" || cmd == "new" || cmd == "rename" || cmd == "remove" {
+        let result: Vec<str> = ["cd"]
+        for i in 1..args.len() { result.push(args[i].clone()) }
+        return result
+    }
+    // In the old two-argument form a missing bare repo meant the cwd.
+    // Never apply that fallback to live Git commands.
+    if cmd == "worktree" && args.len() == 4 && !args[2].contains("/") && !Files.exists(args[2])? {
+        return ["worktree", args[3].clone()]
+    }
+    args.slice(1, args.len())
+}
+
+// Avoid option parsing and CDPATH lookups for relative roots.
+priv fn shell_root(root: str) -> str {
+    if root.starts_with("/") || root.starts_with("./") || root.starts_with("../") {
+        return root.clone()
+    }
+    "./$root"
+}
+
+priv fn destination(root: str, name: str) -> str {
+    shell_quote(std.path.join(shell_root(root), name))
+}
+
+priv fn finish_cd(command: str, target: str) -> str {
+    "$command && \\\n  cd $target && \\\n  printf '%s\\n' $target\n"
+}
+
+pub fn enter_script(root: str, name: str, create: bool) -> str {
+    if !operand(root) || !basename_ok(name) { return "" }
+    let target = destination(root, name)
+    let action = if create { "mkdir -p" } else { "touch" }
+    finish_cd("$action $target", target)
+}
+
+pub fn rename_script(root: str, old: str, name: str) -> str {
+    if !operand(root) || !basename_ok(old) || !basename_ok(name) || old == name { return "" }
+    let source = destination(root, old)
+    let target = destination(root, name)
+    // Never move the source *inside* an existing directory.
+    finish_cd("test ! -e $target && test ! -L $target && \\\n  mv $source $target", target)
+}
+
+pub fn delete_script(root: str, cwd: str, names: Vec<str>) -> str {
+    if !operand(root) || !operand(cwd) || names.is_empty() { return "" }
+    let base = shell_quote(shell_root(root))
+    let script = "cd $base && \\\n"
+    for name in names {
+        if !basename_ok(name) { return "" }
+        let item = if name.starts_with("-") { shell_quote("./$name") } else { shell_quote(name) }
+        script.push("  test -d $item && rm -rf $item && \\\n")
+    }
+    // The old directory may itself have been removed.
+    script.push("cd ${shell_quote(cwd)} 2>/dev/null || cd $base\n")
+    script
+}
+
+pub fn Workspace.clone_script(ws: Workspace, url: str, name: str) -> str {
+    let root = ws.root
+    let date = ws.date
+    if !operand(root) || !basename_ok(date) || !operand(url) || url.starts_with("-") { return "" }
+    let inferred = clone_name(url)
+    if inferred.is_empty() { return "" }
+    let suffix = if name.is_empty() { inferred } else { name.clone() }
+    if !basename_ok(suffix) { return "" }
+    let target = destination(root, "$date-$suffix")
+    finish_cd("git clone ${shell_quote(url)} $target", target)
+}
+
+pub fn Workspace.worktree_script(ws: Workspace, repo: str, name: str) -> str {
+    let root = ws.root
+    let date = ws.date
+    if !operand(root) || !basename_ok(date) || !basename_ok(name) { return "" }
+    if !repo.is_empty() && !operand(repo) { return "" }
+    let target = destination(root, "$date-$name")
+    let git = if repo.is_empty() { "git" } else { "git -C ${shell_quote(repo)}" }
+    let path = if !repo.is_empty() && !root.starts_with("/") { "\"$$PWD\"/$target" } else { target.clone() }
+    finish_cd("$git worktree add $path", target)
+}
+
+test "enter chains operations and escapes literal shell syntax" {
+    let target = "'/tries/O'\"'\"'Brien $$(id)'"
+    assert enter_script("/tries/", "O'Brien $$(id)", false) == "touch $target && \\\n  cd $target && \\\n  printf '%s\\n' $target\n"
+    assert enter_script("-tries", "new", true).starts_with("mkdir -p './-tries/new'")
+    assert shell_quote("a\\") == "'a'\"\\\\\"''"
+}
+
+test "remote and local clone names and custom overrides" {
+    assert clone_name("git@github.com:owner/repo.git") == "owner-repo"
+    assert clone_name("ssh://git@host:2222/user/my.git.repo.git") == "user-my.git.repo"
+    assert clone_name("deploy@host:src/team/project.git") == "deploy-project"
+    assert clone_name("file:///tmp/owner/repo.git/") == "owner-repo"
+    assert clone_name("https://host/").is_empty()
+    assert clone_name("host:").is_empty()
+    assert clone_name("/home/me/repo") == "me-repo"
+    let script = Workspace { root: "/tries", date: "2026-01-01" }.clone_script("https://host/user/repo", "alias")
+    assert script.contains("git clone 'https://host/user/repo' '/tries/2026-01-01-alias'")
+    assert Workspace { root: "/tries", date: "today" }.clone_script("not-a-valid-uri", "").is_empty()
+    assert Workspace { root: "/tries", date: "today" }.clone_script("-bad/repo", "alias").is_empty()
+}
+
+test "worktree uses current or explicit repository" {
+    assert Workspace { root: "/t", date: "date" }.worktree_script("", "fix").starts_with("git worktree add '/t/date-fix'")
+    assert Workspace { root: "/t", date: "date" }.worktree_script("/my repo", "fix").starts_with("git -C '/my repo' worktree add '/t/date-fix'")
+}
+
+test "all operations reject path escapes before emitting any script" {
+    for bad in [".", "..", "a/b", "line\nbreak"] {
+        assert enter_script("/tries", bad, true).is_empty()
+        assert rename_script("/tries", bad, "new").is_empty()
+        assert rename_script("/tries", "old", bad).is_empty()
+        assert delete_script("/tries", "/caller", ["ok", bad.clone()]).is_empty()
+        assert Workspace { root: "/tries", date: "date" }.worktree_script("", bad).is_empty()
+        assert Workspace { root: "/tries", date: "date" }.clone_script("git@host:user/repo", bad).is_empty()
+    }
+}
+
+test "rename and delete only operate on quoted operands" {
+    let rename = rename_script("/tries", "-old", "new")
+    assert rename.contains("mv '/tries/-old' '/tries/new'")
+    assert rename.contains("  cd '/tries/new'")
+    let script = delete_script("/tries", "/caller", ["-flag", "two words"])
+    assert script.contains("test -d './-flag' && rm -rf './-flag'")
+    assert script.contains("test -d 'two words' && rm -rf 'two words'")
+}
+
+// Compatibility only: explicit `exec` serializes but never performs a request.
+pub fn Workspace.script(ws: Workspace, request: Request) -> str needs { std.sys.FsSys } fails { std.sys.IoError } {
+    match request {
+        .Visit(name) => enter_script(ws.root, name, false),
+        .Create(name) => if basename_ok(name) { enter_script(ws.root, "${ws.date}-$name", true) } else { "" },
+        .Clone(url, name) => ws.clone_script(url, name),
+        .Worktree(repo, name) => ws.worktree_script(repo, name),
+        .Rename(old, name) => rename_script(ws.root, old, name),
+        .Remove(names) => delete_script(ws.root, std.sys.cwd()?, names),
+        _ => "",
+    }
+}

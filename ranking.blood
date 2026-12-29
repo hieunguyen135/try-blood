@@ -1,0 +1,148 @@
+namespace tryblood
+
+pub struct Entry { pub name: str, pub modified: u64 }
+
+/// Index into the original scan, with byte offsets into its unstyled name.
+pub struct Hit { pub index: u64, pub positions: Vec<u64>, pub score: f64 }
+
+pub fn scan(root: str) -> Vec<Entry> needs { Files } fails { std.sys.IoError } {
+    let entries: Vec<Entry> = []
+    for child in Files.children(root)? {
+        if child.starts_with(".") { continue }
+        let path = std.path.join(root, child)
+        // Follow directory symlinks, but ignore entries that vanished since list.
+        let (kind, modified) = Files.metadata(path, true) catch { std.sys.IoError { .. } => continue }
+        if kind is .Dir {
+            entries.push(Entry { name: child.clone(), modified })
+        }
+    }
+    entries
+}
+
+pub fn age(modified: u64, now: u64) -> str {
+    let seconds = now.saturating_sub(modified)
+    if seconds < 60 { return "just now" }
+    if seconds < 3600 { return "${seconds / 60}m ago" }
+    if seconds < 86400 { return "${seconds / 3600}h ago" }
+    "${seconds / 86400}d ago"
+}
+
+pub fn has_date_prefix(name: str) -> bool {
+    if name.len() < 11 { return false }
+    for i in 0..11 {
+        if i == 4 || i == 7 || i == 10 {
+            if name.byte(i) != '-' { return false }
+        } else if !std.text.is_ascii_digit(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn fuzzy_hit(entry: Entry, index: u64, needle: Vec<std.text.Char>, now: u64) -> Option<Hit> {
+    let hours = now.saturating_sub(entry.modified).to_f64() / 3600.0
+    let recency = 3.0 / (hours + 1.0).sqrt()
+    if needle.is_empty() {
+        return .Some(Hit { index, positions: [], score: recency })
+    }
+
+    let name = entry.name
+    let positions: Vec<u64> = []
+    let base: f64 = 0.0
+    let last: u64 = 0
+    // Compare whole code points and measure distances in characters, but
+    // retain byte offsets so rendering can highlight the original spelling.
+    let offset: u64 = 0
+    let count: u64 = 0
+    let boundary = true
+    while offset < name.len() {
+        let ch = std.text.decode_char(name, offset)
+        let c = ch.c
+        if positions.len() < needle.len() && std.text.fold_char(c) == needle[positions.len()] {
+            base += 1.0
+            if boundary { base += 1.0 }
+            if !positions.is_empty() { base += 2.0 / (count - last).to_f64().sqrt() }
+            positions.push(offset)
+            last = count
+        }
+        count += 1
+        offset += ch.len
+        boundary = !std.text.is_alphanumeric(c)
+    }
+    if positions.len() != needle.len() { return .None }
+
+    // Density and length only scale the match, not date or recency bonuses.
+    let density = needle.len().to_f64() / (last + 1).to_f64()
+    let length = 10.0 / (count.to_f64() + 10.0)
+    let date: f64 = if has_date_prefix(name) { 2.0 } else { 0.0 }
+    let score = base * density * length + date + recency
+    .Some(Hit { index, positions, score })
+}
+
+pub fn rank(entries: Vec<Entry>, query: str, now: u64) -> Vec<Hit> {
+    let needle: Vec<std.text.Char> = []
+    for c in query.chars() { needle.push(std.text.fold_char(c)) }
+    let hits: Vec<Hit> = []
+    for i in 0..entries.len() {
+        if fuzzy_hit(entries[i], i, needle, now) is .Some(hit) { hits.push(move hit) }
+    }
+    hits.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater }
+        else { std.text.cmp(entries[a.index].name, entries[b.index].name) }
+    }
+    hits
+}
+
+test "rank matches full subsequences with ASCII folding and byte offsets" {
+    let hits = rank([
+        Entry { name: "é-pro", modified: 0 },
+        Entry { name: "orp", modified: 0 },
+        Entry { name: "PRo", modified: 0 },
+    ], "PrO", 86400)
+    assert hits.len() == 2
+    assert hits[0].index == 2
+    assert hits[0].positions == [0, 1, 2]
+    assert hits[1].positions == [3, 4, 5]
+    assert (hits[0].score - (8.0 * 10.0 / 13.0 + 0.6)).abs() < 0.000001
+}
+
+test "empty filter sorts only by recency, clamping future times" {
+    let hits = rank([
+        Entry { name: "2024-01-01-old", modified: 0 },
+        Entry { name: "new", modified: 10801 },
+    ], "", 10800)
+    assert hits.len() == 2
+    assert hits[0].index == 1
+    assert hits[0].score == 3.0
+    assert hits[1].score == 1.5
+    assert hits[1].positions.is_empty()
+}
+
+test "date bonus follows density, proximity, boundary and length scoring" {
+    let hits = rank([
+        Entry { name: "2025-01-0x-a-b", modified: 0 },
+        Entry { name: "2025-01-02-a-b", modified: 0 },
+    ], "ab", 0)
+    assert hits[0].index == 1
+    assert hits[0].positions == [11, 13]
+    let expected = (4.0 + 2.0 / 2.0f64.sqrt()) * (2.0 / 14.0) * (10.0 / 24.0)
+    assert (hits[0].score - expected - 5.0).abs() < 0.000001
+    assert (hits[1].score - expected - 3.0).abs() < 0.000001
+    assert !has_date_prefix("2025-01-02")
+}
+
+test "relative age changes units at the minute, hour and day" {
+    assert age(1, 0) == "just now"
+    assert age(1, 60) == "just now"
+    assert age(1, 61) == "1m ago"
+    assert age(0, 3599) == "59m ago"
+    assert age(0, 3600) == "1h ago"
+    assert age(0, 86399) == "23h ago"
+    assert age(0, 86400) == "1d ago"
+}
+
+
+test "Unicode matches are case folded and never splice bytes across characters" {
+    let hits = rank([Entry { name: "åü", modified: 0 }, Entry { name: "猫Ü", modified: 0 }], "ü", 0)
+    assert hits.len() == 2
+    assert hits[0].positions == [2] || hits[0].positions == [3]
+    assert rank([Entry { name: "àĽ", modified: 0 }], "ý", 0).is_empty()
+}

@@ -1,0 +1,118 @@
+namespace tryblood
+
+pub bundle Backend = { std.sys.Host, std.sys.FsSys, std.os.Libc, Cosmo, Files.Cosmo, System.Cosmo, TerminalHost.Cosmo }
+
+@repr(C)
+pub struct Info { modified: i64, kind: i32 }
+
+pub extern service Cosmo {
+    fn path(mut buffer: [u8]) -> i32 = "try_exe"
+    fn spawn(args: [u8]) -> i32 = "try_spawn"
+    fn dirs(@ptr path: [u8]) -> std.ffi.MutPtr<u8> = "try_opendir"
+    fn next(dir: std.ffi.MutPtr<u8>, mut buffer: [u8]) -> i32 = "try_readdir"
+    fn done(dir: std.ffi.MutPtr<u8>) = "try_closedir"
+    fn info(@ptr path: [u8], follow: i32, mut info: Info) -> i32 = "try_info"
+    fn root(@ptr path: [u8]) -> i32 = "try_makedirs"
+    fn mkdir(@ptr path: [u8]) -> i32 = "try_mkdir"
+    fn unlink(@ptr path: [u8]) -> i32 = "try_unlink"
+    fn remove_tree(@ptr path: [u8]) -> i32 = "try_rmrf"
+    fn touch(@ptr path: [u8]) -> i32 = "try_touch"
+    fn rename(@ptr old: [u8], @ptr new: [u8]) -> i32 = "try_rename"
+    fn open() -> i32 = "try_tty_open"
+    fn size() -> i32 = "try_tty_size"
+    fn wait(ms: i32) -> i32 = "try_tty_wait"
+    fn close() = "try_tty_close"
+}
+
+priv fn check_io(rc: i32, path: str) fails { std.sys.IoError } {
+    if rc >= 0 { return }
+    let kind: std.sys.IoKind = match rc {
+        -2 => .NotFound, -13 => .Denied, -17 => .Exists, -20 => .NotDir,
+        _ => .Other { code: -rc },
+    }
+    fail std.sys.IoError { kind, path: path.clone() }
+}
+
+pub layer Files.Cosmo: Files needs { Cosmo } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        let info = Info { modified: 0, kind: 0 }
+        let rc = Cosmo.info(cpath(path), 0, mut info)
+        if rc == -2 || rc == -20 { return false }
+        check_io(rc, path)?
+        true
+    }
+    fn children(path: str) -> Vec<str> fails { std.sys.IoError } {
+        let dir = Cosmo.dirs(cpath(path))
+        if dir.is_null() { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        defer Cosmo.done(dir)
+        let names: Vec<str> = []
+        let buf = Vec.filled<u8>(4096, 0)
+        while true {
+            let n = Cosmo.next(dir, mut buf.slice_mut(0, 4096))
+            check_io(n, path)?
+            if n == 0 { break }
+            let name = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+            if !name.is_empty() && name != "." && name != ".." { names.push(name) }
+        }
+        names
+    }
+    fn metadata(path: str, follow: bool) -> (std.sys.FileKind, u64) fails { std.sys.IoError } {
+        let info = Info { modified: 0, kind: 0 }
+        check_io(Cosmo.info(cpath(path), if follow { 1 } else { 0 }, mut info), path)?
+        let kind: std.sys.FileKind = match info.kind { 1 => .Dir, 2 => .Symlink, _ => .Other }
+        (kind, std.num.max(info.modified, 0).to_u64())
+    }
+    fn make_root(path: str) fails { std.sys.IoError } { check_io(Cosmo.root(cpath(path)), path)? }
+    fn make_child(path: str) fails { std.sys.IoError } { check_io(Cosmo.mkdir(cpath(path)), path)? }
+    fn unlink(path: str) fails { std.sys.IoError } { check_io(Cosmo.unlink(cpath(path)), path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { check_io(Cosmo.remove_tree(cpath(path)), path)? }
+    fn touch(path: str) fails { std.sys.IoError } { check_io(Cosmo.touch(cpath(path)), path)? }
+    fn rename_child(old: str, new: str) fails { std.sys.IoError } { check_io(Cosmo.rename(cpath(old), cpath(new)), old)? }
+}
+
+pub layer System.Cosmo: System needs { Cosmo } {
+    fn self_path() -> str fails { std.sys.IoError } {
+        let buf = Vec.filled<u8>(32768, 0)
+        let n = Cosmo.path(mut buf.slice_mut(0, 32768))
+        check_io(n, "executable")?
+        std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    }
+    fn spawn(args: Vec<str>) -> bool fails { std.sys.IoError } {
+        let argv = std.bytes.Bytes.new()
+        for arg in args {
+            argv.push_str(arg)
+            argv.push_byte(0)
+        }
+        let rc = Cosmo.spawn(argv.view_of())
+        check_io(rc, args[0])?
+        rc == 0
+    }
+}
+
+pub linear struct Driver { }
+
+pub layer TerminalHost.Cosmo: TerminalHost needs { Cosmo } {
+    fn open() -> Console fails { std.sys.IoError } {
+        let fd = Cosmo.open()
+        check_io(fd, "/dev/tty")?
+        Console { fd: std.os.from_raw(fd), driver: Driver {} }
+    }
+    fn size(tty: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        let size = Cosmo.size()
+        check_io(size, "terminal size")?
+        std.sys.Winsize { rows: (size / 65536).to_u16(), cols: (size % 65536).to_u16(), x_pixels: 0, y_pixels: 0 }
+    }
+    fn wait(mut driver: Driver, timeout_ms: i32) -> i32 { Cosmo.wait(timeout_ms) }
+    fn close(move console: Console) {
+        let Console { fd, driver } = console
+        let Driver {} = driver
+        let _ = std.os.into_raw(move fd)
+        Cosmo.close()
+    }
+}
+
+priv fn cpath(path: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(path)
+    bytes.push(0)
+    bytes
+}

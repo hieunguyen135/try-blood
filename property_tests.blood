@@ -1,0 +1,208 @@
+namespace tryblood
+
+// Each non-final byte must leave the decoder waiting, even at a nonzero
+// offset. Adjacent tokens exercise consumption when reads coalesce too.
+test "fragmented terminal keys retain boundaries and values" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let wire: Vec<str> = ["x", "ü", "猫", "🌒", "\x1b[A", "\x1bOD", "\x1b[1;5C", "\x1b[3~", "\x1b[200~", "\x1b[201~", "\r", "\x01", "\x7f"]
+    let keys: Vec<str> = ["x", "ü", "猫", "🌒", "UP", "LEFT", "RIGHT", "DELETE", "PASTE-BEGIN", "PASTE-END", "ENTER", "CTRL-A", "BACKSPACE"]
+    let buf = std.bytes.Bytes.new()
+    let choices: Vec<u64> = []
+    for i in 0..16 {
+        let n = rng.below(wire.len())
+        choices.push(n)
+        let start = buf.len()
+        let token = wire[n]
+        for j in 0..token.len() {
+            buf.push_byte(token.byte(j))
+            let (key, used) = decode_key(buf, start, false)
+            if j + 1 < token.len() { assert used == 0 }
+            else {
+                assert used == token.len()
+                assert key == keys[n]
+            }
+        }
+    }
+    let at: u64 = 0
+    for n in choices {
+        let (key, used) = decode_key(buf, at, false)
+        assert used == wire[n].len()
+        assert key == keys[n]
+        at += used
+    }
+    assert at == buf.len()
+}
+
+// An idle timeout must drain even malformed UTF-8 and unterminated CSI.
+test "key decoder flush always makes bounded progress" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let buf = std.bytes.Bytes.new()
+    if rng.below(2) == 0 { buf.push_str("\x1b[") }
+    if rng.below(4) == 0 { buf.push_str(std.text.repeat(";", 33)) }
+    let length = 1 + rng.below(64)
+    for i in 0..length { buf.push_byte(rng.below(256).to_u8()) }
+    let at: u64 = 0
+    while at < buf.len() {
+        let (key, used) = decode_key(buf, at, true)
+        assert used > 0 && used <= buf.len() - at
+        let (pending, count) = decode_key(buf, at, false)
+        if count != 0 {
+            assert count == used
+            assert pending == key
+        }
+        at += used
+    }
+    assert at == buf.len()
+}
+
+test "normalization preserves words, collapses separators and rejects unsafe input" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let words: Vec<str> = ["a", "XYZ", "_", "2.0", ".", "..", "9", "a_B"]
+    let gaps: Vec<str> = [" ", "--", "- \t-", "\r\n", " \t", "-"]
+    let invalid: Vec<str> = ["/", "\\", "猫", "'", "$", "\x1b", ":", "*"]
+    let parts: Vec<str> = []
+    let raw = ""
+    if rng.below(2) == 0 { raw.push(gaps[rng.below(gaps.len())]) }
+    for i in 0..rng.below(12) {
+        if i > 0 { raw.push(gaps[rng.below(gaps.len())]) }
+        let word = words[rng.below(words.len())]
+        parts.push(word.clone())
+        raw.push(word)
+    }
+    if rng.below(2) == 0 { raw.push(gaps[rng.below(gaps.len())]) }
+    let suffix = normalize(raw)
+    assert suffix == std.text.join(parts, "-")
+    assert normalize(suffix) == suffix
+    assert basename_ok("2026-01-01-$suffix")
+    let cut = rng.below(raw.len() + 1)
+    let bad = invalid[rng.below(invalid.len())]
+    assert normalize("${raw[0..cut]}$bad${raw[cut..raw.len()]}") == ""
+}
+
+priv fn sample_text(mut rng: std.rand.Rng, alphabet: Vec<str>, size: u64) -> str {
+    let text = ""
+    for i in 0..size { text.push(alphabet[rng.below(alphabet.len())]) }
+    text
+}
+
+// Match backwards to decide membership independently of the scorer's
+// leftmost match. A valid highlight is a separate, forward witness.
+priv fn contains_query(name: str, needle: Vec<std.text.Char>) -> bool {
+    let chars: Vec<std.text.Char> = []
+    for c in name.chars() { chars.push(std.text.fold_char(c)) }
+    let left = needle.len()
+    let i = chars.len()
+    while i > 0 && left > 0 {
+        i -= 1
+        if chars[i] == needle[left - 1] { left -= 1 }
+    }
+    left == 0
+}
+
+test "rank returns exactly the subsequences in score then name order" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let alphabet: Vec<str> = ["a", "A", "b", "Ü", "ü", "猫", "🌒", "-"]
+    let size = rng.below(5)
+    let query = sample_text(mut rng, alphabet, size)
+    let needle: Vec<std.text.Char> = []
+    for c in query.chars() { needle.push(std.text.fold_char(c)) }
+    // Force both a tie and a duplicate name at distinct source indices.
+    let entries: Vec<Entry> = [Entry { name: "z$query", modified: 0 }, Entry { name: "x$query", modified: 0 }, Entry { name: "z$query", modified: 0 }]
+    for i in 0..9 {
+        let length = rng.below(13)
+        let name = sample_text(mut rng, alphabet, length)
+        if rng.below(3) == 0 { name = "2026-01-01-$name" }
+        entries.push(Entry { name: move name, modified: rng.below(6) * 3600 })
+    }
+    let hits = rank(entries, query, 10800)
+    let seen: Vec<u64> = []
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        assert hit.index < entries.len()
+        assert !seen.contains(hit.index)
+        seen.push(hit.index)
+        let name = entries[hit.index].name
+        assert hit.score > 0.0
+        if i > 0 {
+            let prev = hits[i - 1]
+            assert prev.score >= hit.score
+            if prev.score == hit.score { assert !(std.text.cmp(entries[prev.index].name, name) is .Greater) }
+        }
+        assert hit.positions.len() == needle.len()
+        let offset: u64 = 0
+        let matched: u64 = 0
+        while offset < name.len() && matched < needle.len() {
+            let ch = std.text.decode_char(name, offset)
+            if offset == hit.positions[matched] {
+                assert std.text.fold_char(ch.c) == needle[matched]
+                matched += 1
+            }
+            offset += ch.len
+        }
+        assert matched == needle.len()
+    }
+    for i in 0..entries.len() { assert seen.contains(i) == contains_query(entries[i].name, needle) }
+}
+
+// Paths can contain terminal controls. Exercise browsing and both dialogs,
+// including zero-sized windows and wide graphemes next to the clip edge.
+test "plain picker frames stay inside the viewport and strip controls" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let alphabet: Vec<str> = ["a", "猫", "🌘", "é", " ", "\r", "\n", "\t", "\x1b[2J", "\x7f", "\u{009b}"]
+    let length = 1 + rng.below(18)
+    let name = sample_text(mut rng, alphabet, length)
+    let entries: Vec<Entry> = [Entry { name: name.clone(), modified: 0 }]
+    let mode = rng.below(4)
+    let state = picker(if mode == 0 { name } else { "" })
+    let hits = rank(entries, state.query, 0)
+    let rows = rng.below(16)
+    let cols = rng.below(60)
+    if mode == 2 { let _ = press(mut state, entries, hits, "CTRL-R", rows) }
+    if mode == 3 {
+        let _ = press(mut state, entries, hits, "CTRL-D", rows)
+        let _ = press(mut state, entries, hits, "ENTER", rows)
+    }
+    let frame = render(state, entries, hits, 0, cols, rows, false)
+    if cols == 0 || rows == 0 { assert frame.is_empty() }
+    else {
+        assert frame.lines().len() <= rows
+        for line in frame.lines() { assert std.text.str_width(line) <= cols }
+        for c in frame.chars() { assert c == 10 || (c >= 32 && (c < 127 || c >= 160)) }
+    }
+}
+
+test "deletion requires the exact confirmation and returns only visible marks" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let entries: Vec<Entry> = []
+    let state = picker("")
+    let count = 1 + rng.below(8)
+    for i in 0..count {
+        let prefix = if rng.below(2) == 0 { "a" } else { "b" }
+        entries.push(Entry { name: "$prefix$i", modified: 0 })
+    }
+    let hits = rank(entries, "", 0)
+    let expected: Vec<str> = []
+    for i in 0..count {
+        if i == 0 || rng.below(2) == 0 {
+            let _ = press(mut state, entries, hits, "CTRL-D", 8)
+            let name = entries[hits[i].index].name
+            if name.starts_with("a") { expected.push(name.clone()) }
+        }
+        let _ = press(mut state, entries, hits, "DOWN", 8)
+    }
+    let _ = press(mut state, entries, hits, "a", 8)
+    let visible = rank(entries, state.query, 0)
+    assert press(mut state, entries, visible, "ENTER", 8) is .Continue
+    assert in_dialog(state) == !expected.is_empty()
+    if expected.is_empty() { return }
+    let letters: Vec<str> = ["Y", "E", "S", "y", "e", "s", " "]
+    let length = rng.below(6)
+    let reply = if rng.below(2) == 0 { "YES" } else { sample_text(mut rng, letters, length) }
+    for key in injected(reply) { assert press(mut state, entries, visible, key, 8) is .Continue }
+    let action = press(mut state, entries, visible, "ENTER", 8)
+    assert !in_dialog(state)
+    if reply == "YES" {
+        let .Delete(names) = action else { assert false; return }
+        assert names == expected
+    } else { assert action is .Continue }
+}

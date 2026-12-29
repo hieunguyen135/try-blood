@@ -1,0 +1,100 @@
+namespace tryblood
+
+pub bundle Backend = { std.sys.Host, std.sys.FsSys, std.os.Libc, Files.Native, System.Native, TerminalHost.Native }
+
+pub layer Files.Native: Files needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn children(path: str) -> Vec<str> fails { std.sys.IoError } {
+        let names: Vec<str> = []
+        for item in std.sys.Fs.list(path)? { names.push(item.name.clone()) }
+        names
+    }
+
+    fn metadata(path: str, follow: bool) -> (std.sys.FileKind, u64) fails { std.sys.IoError } {
+        let stat = if follow { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } else { std.sys.Fs.lstat(path)? }
+        (stat.kind, std.num.max(stat.modified.ns, 0).to_u64() / 1_000_000_000)
+    }
+
+    fn make_root(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn make_child(path: str) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, 448)? }
+    fn unlink(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn touch(path: str) fails { std.sys.IoError } { std.sys.Fs.set_times(path, .Now, .Now)? }
+    fn rename_child(old: str, new: str) fails { std.sys.IoError } { std.sys.Fs.rename(old, new)? }
+}
+
+pub layer System.Native: System needs { std.sys.Process } {
+    fn self_path() -> str fails { std.sys.IoError } { std.sys.Process.self_path()? }
+    fn spawn(args: Vec<str>) -> bool fails { std.sys.IoError } {
+        let cmd = std.sys.argv_command(args)
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        let result = std.sys.Process.run_status(cmd)?
+        if result.status is .Code { code } {
+            if code == 0 { return true }
+        }
+        false
+    }
+}
+
+pub linear struct Driver {
+    poll: std.sys.Poller
+    watcher: std.sys.SignalWatcher
+    saved: std.sys.TtyMode
+    events: Vec<std.sys.PollEvent>
+}
+
+priv fn setup(tty: std.os.Fd, mut poll: std.sys.Poller) -> (std.sys.SignalWatcher, std.sys.TtyMode)
+    needs { std.sys.Tty, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poll, tty.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let watcher = std.sys.Signals.open([.Term, .Int, .Hup, .Quit])?
+    let saved = std.sys.Tty.raw_mode(tty) catch { e => {
+        std.sys.Signals.close(move watcher) ?? ()
+        fail e
+    } }
+    (watcher, saved)
+}
+
+pub layer TerminalHost.Native: TerminalHost needs { std.sys.Fs, std.sys.Tty, std.sys.Poll, std.sys.Signals } {
+    fn open() -> Console fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open("/dev/tty", .ReadWrite)?
+        let poll = std.sys.Poll.open() catch { e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        } }
+        let (watcher, saved) = setup(fd, mut poll) catch { e => {
+            std.sys.Poll.close(mut poll) ?? ()
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        } }
+        Console { fd, driver: Driver { poll, watcher, saved, events: [] } }
+    }
+    fn size(tty: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } { std.sys.Tty.winsize(tty)? }
+    fn wait(mut driver: Driver, timeout_ms: i32) -> i32 fails { std.sys.IoError } {
+        if (std.sys.Signals.try_recv(driver.watcher)?).is_some() { return -1 }
+        driver.events.clear()
+        std.sys.Poll.wait(mut driver.poll, mut driver.events, .Some(timeout_ms.to_u64() * 1_000_000))?.to_i32()
+    }
+    fn close(move console: Console) {
+        let Console { fd, driver } = console
+        let Driver { poll, watcher, saved, events: _ } = driver
+        std.sys.Tty.restore(fd, saved) ?? ()
+        std.sys.Signals.close(move watcher) ?? ()
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+test "scan returns immediate visible directories and whole seconds" {
+    provide { std.sys.MemFs, Files.Native } {
+        std.sys.Fs.make_dir_all("/tries/.hidden")?
+        std.sys.Fs.make_dir_all("/tries/work/nested")?
+        std.sys.Fs.write("/tries/file", b"text")?
+        let stamp = std.time.Timestamp { ns: 42_123_456_789 }
+        std.sys.Fs.set_times("/tries/work", .Omit, .At(stamp))?
+        let entries = scan("/tries")?
+        assert entries.len() == 1
+        assert entries[0].name == "work"
+        assert entries[0].modified == 42
+    }
+}
