@@ -32,15 +32,16 @@ test "picker scrolls over ranked hits and last creation row" {
     let state = picker("a")
     state.today = "2025-10-10"
     let _ = type_keys(mut state, ["UP", "DOWN", "DOWN", "DOWN"])
-    let frame = render(state, picker_entries(), picker_hits(), 100, 80, 8, false)
-    assert frame.contains("→ 📂 Create new: 2025-10-10-a")
+    let frame = render(state, picker_entries(), picker_hits(), 100, 80, 2, false)
+    assert frame.contains("› + 2025-10-10-a")
     assert !frame.contains("beta")
+    let previous = state.clone()
     let .Create(query) = type_keys(mut state, ["ENTER"]) else {
         assert false
         return
     }
     assert query == "a"
-    let .Enter(name) = type_keys(mut state, ["CTRL-P", "ENTER"]) else {
+    let .Enter(name) = type_keys(mut previous, ["CTRL-P", "ENTER"]) else {
         assert false
         return
     }
@@ -51,7 +52,7 @@ test "picker requires exact confirmation and deletes visible marks only" {
     let state = picker("")
     let _ = type_keys(mut state, ["CTRL-D", "DOWN", "CTRL-D", "ENTER"])
     assert in_dialog(state)
-    assert render(state, picker_entries(), picker_hits(), 100, 80, 24, false).contains("Delete 2 directories?")
+    assert render(state, picker_entries(), picker_hits(), 100, 80, 24, false).contains("Delete 2 workspaces permanently?")
     assert type_keys(mut state, ["y", "e", "s", "ENTER"]) is .Continue
     assert !in_dialog(state)
     let _ = press(mut state, picker_entries(), picker_hits().slice(0, 1), "ENTER", 24)
@@ -74,12 +75,14 @@ test "picker rename preserves dates and rejects traversal and collisions" {
     assert type_keys(mut state, ["DOWN", "CTRL-R", "ENTER"]) is .Continue
     assert type_keys(mut state, ["CTRL-R", "/", "ENTER"]) is .Continue
     assert type_keys(mut state, ["CTRL-R", "CTRL-U", "b", "e", "t", "a", "ENTER"]) is .Continue
-    let .Rename(old, name) = type_keys(mut state, ["CTRL-R", "n", " ", "x", "ENTER"]) else {
+    let .Rename(old, name) = type_keys(mut state, ["ESC", "CTRL-R", "n", " ", "x", "ENTER"]) else {
         assert false
         return
     }
     assert old == "2025-11-01-alpha" && name == "2025-11-01-n-x"
-    let .Rename(_, other) = type_keys(mut state, ["UP", "CTRL-R", "x", "ENTER"]) else {
+    let second = picker("")
+    second.today = "2025-11-02"
+    let .Rename(_, other) = type_keys(mut second, ["UP", "CTRL-R", "x", "ENTER"]) else {
         assert false
         return
     }
@@ -90,10 +93,10 @@ test "picker clips to cell boundaries and emits only safe lines" {
     let state = picker("a")
     let hits = picker_hits()
     let frame = render(state, picker_entries(), hits, 100, 70, 24, false)
-    assert frame.contains("→ 📁 beta") && frame.contains(", 3.2")
+    assert frame.contains("›   beta") && frame.contains("just now")
     assert !frame.ends_with("\n") && !frame.contains("\x1b")
     let styled = render(state, picker_entries(), hits, 100, 70, 24, true)
-    assert styled.contains("\x1b[38;5;11me") && !styled.contains("\x1b[?1049")
+    assert styled.contains("\x1b[1;4;38;5;215me") && !styled.contains("\x1b[?1049")
     let entries: Vec<Entry> = [Entry { name: "中🌘中中中", modified: 100 }, Entry { name: "\n\x1b[2J", modified: 100 }]
     for width in 1..25 {
         let view_text = render(state, entries, hits, 100, width, 10, false)

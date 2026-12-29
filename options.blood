@@ -1,70 +1,126 @@
 namespace tryblood
 
+@derive(Copy)
+pub enum ColorMode { Auto, Always, Never }
+
+priv fn use_color(mode: ColorMode, tty: bool, disabled: bool) -> bool {
+    match mode { .Auto => tty && !disabled, .Always => true, .Never => false }
+}
+
 pub struct Options {
     pub script_fd: i32 = -1
     pub root: str = ""
     pub args: Vec<str> = []
     pub keys: Option<str> = .None
     pub snapshot: bool = false
-    pub color: bool = true
+    pub color: ColorMode = .Auto
+    pub paths: bool = false
+    pub limit: u64 = 0
     pub help: bool = false
     pub version: bool = false
     pub error: str = ""
 }
 
-pub fn options(args: Vec<str>) -> Options {
-    let opts = Options {}
-    let parse = true
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i]
-        i += 1
-        if !parse {
-            opts.args.push(arg.clone())
-        } else if arg == "--" {
-            parse = false
-        } else if arg == "--version" || arg == "-v" {
-            opts.version = true
-        } else if arg == "--help" || arg == "-h" {
-            opts.help = true
-        } else if arg == "--and-exit" {
-            opts.snapshot = true
-        } else if arg == "--no-expand-tokens" {
-            // Token expansion is never enabled.
-            continue
-        } else if arg == "--no-colors" {
-            opts.color = false
-        } else if arg.starts_with("--cd-fd=") || arg == "--cd-fd" {
-            opts.error = "Old try hook. Reload your shell or run source <(command try init zsh)."
-            return opts
-        } else if arg.starts_with("--script-fd=") || arg == "--script-fd" {
-            let number = if arg == "--script-fd" {
-                i += 1
-                args.get(i - 1) ?? ""
-            } else { arg[12..arg.len()].clone() }
-            let fd = std.num.parse_u64(number) ?? 0
+priv fn set_value(mut opts: Options, flag: str, value: str) {
+    match flag {
+        "--path" => {
+            if value.is_empty() { opts.error = "--path requires a directory" }
+            opts.root = value.clone()
+        }
+        "--and-keys" => { opts.keys = .Some(value.clone()) }
+        "--limit" => {
+            opts.limit = std.num.parse_u64(value) ?? 0
+            if opts.limit == 0 { opts.error = "--limit requires a positive integer" }
+        }
+        "--script-fd" => {
+            let fd = std.num.parse_u64(value) ?? 0
             if opts.script_fd >= 0 || fd < 3 || fd > 2147483647 {
                 opts.error = "Expected one --script-fd=N with N >= 3"
-                return opts
+            } else { opts.script_fd = fd.to_i32() }
+        }
+        _ => { opts.error = "Unknown option: $flag" }
+    }
+}
+
+pub fn options(args: Vec<str>) -> Options {
+    let opts = Options {}
+    let i: u64 = 0
+    while i < args.len() && opts.error.is_empty() {
+        let arg = args[i]
+        i += 1
+        if arg == "--" {
+            for j in i..args.len() { opts.args.push(args[j].clone()) }
+            break
+        }
+        let eq = arg.find("=") ?? arg.len()
+        let flag = arg[0..eq].clone()
+        if flag == "--path" || flag == "--and-keys" || flag == "--script-fd" || flag == "--limit" {
+            if eq < arg.len() { set_value(mut opts, flag, arg[eq + 1..arg.len()].clone()) }
+            else if i == args.len() { opts.error = "$flag requires a value" }
+            else { set_value(mut opts, flag, args[i]); i += 1 }
+            continue
+        }
+        match arg {
+            "--version" | "-v" => { opts.version = true }
+            "--help" | "-h" => { opts.help = true }
+            "--and-exit" => { opts.snapshot = true }
+            "--no-expand-tokens" => {}
+            "--paths" => { opts.paths = true }
+            "--color" => opts.color = .Always
+            "--no-colors" => opts.color = .Never
+            _ => {
+                if flag == "--cd-fd" { opts.error = "Old try hook. Reload your shell or run command try --help." }
+                else if arg.starts_with("--") { opts.error = "Unknown option: $flag. See try --help." }
+                else { opts.args.push(arg.clone()) }
             }
-            opts.script_fd = fd.to_i32()
-        } else if arg == "--path" || arg == "--and-keys" {
-            if i == args.len() {
-                opts.error = "$arg requires a value"
-                return opts
-            }
-            if arg == "--path" { opts.root = args[i].clone() }
-            else { opts.keys = .Some(args[i].clone()) }
-            i += 1
-        } else if arg.starts_with("--path=") {
-            opts.root = arg[7..arg.len()].clone()
-        } else if arg.starts_with("--and-keys=") {
-            opts.keys = .Some(arg[11..arg.len()].clone())
-        } else {
-            opts.args.push(arg.clone())
         }
     }
     opts
+}
+
+pub enum Command {
+    Pick(str), Previous, Go(str), Path(str), List(str), New(str), Clone(str, str),
+    Worktree(str, str), Rename(str, str), Remove(str), Invalid(str)
+}
+
+// Parse the words after exec once. Only the picker is a fallback for a free query.
+priv fn command(opts: Options) -> Command {
+    let args = opts.args.slice(1, opts.args.len())
+    let n = args.len()
+    let cmd = args.get(0) ?? ""
+    let a = args.get(1) ?? ""
+    let b = args.get(2) ?? ""
+    if cmd != "list" && (opts.paths || opts.limit > 0) { return .Invalid("--paths and --limit are for try list only") }
+    let tail = if n > 1 { std.text.join(args.slice(1, n), " ") } else { "" }
+    match cmd {
+        "-" => if n == 1 { .Previous } else { .Invalid("Usage: try -") },
+        "go" => if tail.trim().is_empty() { .Invalid("Usage: try go <query>") } else { .Go(tail) },
+        "path" => .Path(tail),
+        "list" => .List(tail),
+        "new" => if tail.is_empty() { .Invalid("Usage: try new <name>") } else { .New(tail) },
+        "rename" => if n == 3 { .Rename(a, b) } else { .Invalid("Usage: try rename <old> <new>") },
+        "remove" => if n == 2 { .Remove(a) } else { .Invalid("Usage: try remove <name>") },
+        "worktree" => {
+            if n == 2 { return .Worktree("", a) }
+            if n == 3 { return .Worktree(if a == "dir" { "" } else { a.clone() }, b) }
+            .Invalid("Usage: try worktree [repo] <name>")
+        }
+        _ => {
+            if cmd == "clone" || (cmd == "cd" && remote(a)) {
+                if a.is_empty() || n > 3 { return .Invalid("Usage: try clone <url> [name]") }
+                return .Clone(a, b)
+            }
+            if cmd == "cd" { return .Pick(tail) }
+            if remote(cmd) {
+                if n > 2 { return .Invalid("Usage: try <url> [name]") }
+                return .Clone(cmd, a)
+            }
+            if a == "worktree" && n == 3 { return .Worktree(cmd, b) }
+            if cmd == "." && n == 2 { return .Worktree("", a) }
+            if cmd == "." || a == "worktree" { return .Invalid("Usage: try worktree [repo] <name>") }
+            .Pick(std.text.join(args, " "))
+        }
+    }
 }
 
 pub fn normalize(name: str) -> str {
@@ -119,4 +175,18 @@ test "collision suffixes advance without wrapping" {
     assert next_version("trial9") == "trial10"
     assert next_version("trial-2") == "trial-3"
     assert next_version("18446744073709551615") == "18446744073709551615-2"
+}
+
+// Only an explicit exec can cross from the binary interface to a command.
+pub enum Route { Help, Version, Activate, Init, Exec(Command), Error(str) }
+
+pub fn route(opts: Options) -> Route {
+    if !opts.error.is_empty() { return .Error(opts.error.clone()) }
+    if opts.help { return .Help }
+    if opts.version { return .Version }
+    match opts.args.get(0) ?? "" {
+        "exec" => .Exec(command(opts)),
+        "init" => .Init,
+        _ => .Activate,
+    }
 }

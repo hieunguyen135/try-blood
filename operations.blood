@@ -71,7 +71,7 @@ priv fn in_repo(dir: str) -> bool needs { Files } {
 // picker and noninteractive commands go through the same script generator.
 pub enum Request {
     Visit(str), Create(str), Clone(str, str), Worktree(str, str),
-    Rename(str, str), Remove(Vec<str>), Cancel, Invalid(str)
+    Rename(str, str), Remove(Vec<str>), Data(Vec<str>), Cancel, Invalid(str)
 }
 
 pub fn from_picker(action: Action) -> Request {
@@ -96,24 +96,76 @@ pub fn Workspace.worktree(ws: Workspace, repo: str, suffix: str) -> Request
     if in_repo(dir) { .Worktree(repo.clone(), name) } else { .Create(name) }
 }
 
-// Exact names win. Never use a fuzzy match for rename or removal.
-pub fn resolve(entries: Vec<Entry>, query: str) -> str {
-    let found = ""
-    let count: u64 = 0
+// Exact names take precedence even when several earlier suffixes matched.
+pub enum Lookup { Found(str), Missing, Ambiguous(str, str) }
+
+pub fn lookup(entries: Vec<Entry>, query: str) -> Lookup {
+    if !basename_ok(query) { return .Missing }
+    let result: Lookup = .Missing
     for entry in entries {
-        if entry.name == query { return entry.name.clone() }
+        if entry.name == query { return .Found(entry.name.clone()) }
         if has_date_prefix(entry.name) && entry.name[11..entry.name.len()] == query {
-            found = entry.name.clone()
-            count += 1
+            if result is .Found(first) { result = .Ambiguous(first.clone(), entry.name.clone()) }
+            else if result is .Missing { result = .Found(entry.name.clone()) }
         }
     }
-    if count == 1 { found } else { "" }
+    result
 }
 
-test "destructive commands reject ambiguous and fuzzy matches" {
-    let entries: Vec<Entry> = [Entry { name: "2026-01-01-app", modified: 0 }, Entry { name: "2026-01-02-app", modified: 0 }]
-    assert resolve(entries, "app").is_empty()
-    assert resolve(entries, "ap").is_empty()
-    assert resolve(entries, "2026-01-01-app") == "2026-01-01-app"
-    assert resolve(entries.slice(0, 1), "app") == "2026-01-01-app"
+
+pub fn rename_request(old: str, replacement: str) -> Request {
+    let name = replacement.trim().replace(" ", "-")
+    if !basename_ok(name) { return .Invalid("Invalid new name. Use a single directory name.") }
+    if has_date_prefix(old) && !has_date_prefix(name) { name = "${old[0..11]}$name" }
+    if old == name { return .Invalid("Workspace already has that name.") }
+    .Rename(old.clone(), name)
+}
+
+// A ranked command has no path to creation, confirmation or the picker.
+pub fn ranked(cmd: Command, opts: Options, entries: Vec<Entry>, cwd: str, now: u64) -> Request {
+    let query = match cmd {
+        .List(q) | .Go(q) | .Path(q) => q.clone(),
+        .Previous => "",
+        _ => return .Invalid("Expected a ranked command"),
+    }
+    let lines: Vec<str> = []
+    for hit in rank(entries, query, now) {
+        let name = entries[hit.index].name
+        if !operand(name) { continue }
+        let path = std.path.join(opts.root, name)
+        match cmd {
+            .List(_) => {
+                lines.push(if opts.paths { path.clone() } else { name.clone() })
+                if lines.len() == opts.limit { break }
+            }
+            .Path(_) => return .Data([path]),
+            .Go(_) => return .Visit(name.clone()),
+            .Previous => {
+                let dir = std.path.normalize(path)
+                if cwd != dir && !cwd.starts_with("$dir/") { return .Visit(name.clone()) }
+            }
+            _ => return .Invalid("Expected a ranked command"),
+        }
+    }
+    if cmd is .List(_) { return .Data(lines) }
+    if cmd is .Previous { return .Invalid("No other workspace. Use try new <name> to create one.") }
+    .Invalid("No matching workspace. Run try list to see available names.")
+}
+
+// Improve the diagnostic now; scripts still recheck the destination later.
+pub fn Workspace.collision(ws: Workspace, action: Request) -> str needs { Files } fails { std.sys.IoError } {
+    let target = match action {
+        .Create(name) | .Worktree(_, name) => "${ws.date}-$name",
+        .Clone(url, name) => {
+            let suffix = if name.is_empty() { clone_name(url) } else { name.clone() }
+            "${ws.date}-$suffix"
+        }
+        .Rename(_, name) => name.clone(),
+        _ => return "",
+    }
+    let path = std.path.join(ws.root, target)
+    if Files.exists(path)? {
+        return "Workspace already exists: $target. Choose another name."
+    }
+    ""
 }

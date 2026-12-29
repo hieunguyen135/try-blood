@@ -1,0 +1,96 @@
+namespace tryblood
+
+// Small ASCII universe so a subset of byte offsets is also a subset of
+// letters. Enumerate every string, including shorter ones and the empty one.
+priv fn rank_strings(limit: u64) -> Vec<str> {
+    let strings: Vec<str> = [""]
+    let first: u64 = 0
+    for depth in 0..limit {
+        let end = strings.len()
+        for i in first..end {
+            for c in ["a", "b", "-"] {
+                let s = "${strings[i]}$c"
+                strings.push(move s)
+            }
+        }
+        first = end
+    }
+    strings
+}
+
+// Independent of the prefix machine and numeric score: enumerate every
+// possible witness, preferring contiguous word starts, then short spans.
+// Increasing masks break ties by earliest end and earliest inner letters.
+priv fn oracle_positions(name: str, query: str) -> Vec<u64> {
+    let count: u64 = 1
+    for i in 0..name.len() { count *= 2 }
+    let best: Vec<u64> = []
+    let shortest = name.len() + 1
+    let word = false
+    for mask in 1..count {
+        let bits = mask
+        let offsets: Vec<u64> = []
+        let spelling = ""
+        for i in 0..name.len() {
+            if bits % 2 == 1 {
+                spelling.push(name[i..i + 1])
+                offsets.push(i)
+            }
+            bits /= 2
+        }
+        if spelling != query { continue }
+        let start = offsets[0]
+        let span = offsets[offsets.len() - 1] + 1 - start
+        let boundary = start == 0 || name.byte(start - 1) == '-'
+        let whole = span == query.len() && boundary
+        if span < shortest || (whole && !word) {
+            shortest = span
+            word = whole
+            best = move offsets
+        }
+    }
+    best
+}
+
+test "bounded rank: optimal witness for every short name and query" {
+    let names = rank_strings(4)
+    let queries = rank_strings(3)
+    let cases: u64 = 0
+    for name in names {
+        let entries: Vec<Entry> = [Entry { name: name.clone(), modified: 0 }]
+        for query in queries {
+            let expected = oracle_positions(name, query)
+            let hits = rank(entries, query, 0)
+            if !query.is_empty() && expected.is_empty() { assert hits.is_empty() }
+            else {
+                assert hits.len() == 1 && hits[0].score > 0.0
+                assert hits[0].positions == expected
+            }
+            cases += 1
+        }
+    }
+    assert cases == 4840
+}
+
+test "bounded rank: every pair of short tokens intersects and merges highlights" {
+    let tokens = rank_strings(2)
+    for name in rank_strings(3) {
+        let entries: Vec<Entry> = [Entry { name: name.clone(), modified: 0 }]
+        for left in tokens {
+            let a = oracle_positions(name, left)
+            for right in tokens {
+                let b = oracle_positions(name, right)
+                let hits = rank(entries, "$left  $right", 0)
+                if (!left.is_empty() && a.is_empty()) || (!right.is_empty() && b.is_empty()) {
+                    assert hits.is_empty()
+                } else {
+                    let union: Vec<u64> = []
+                    for i in 0..name.len() {
+                        if a.contains(i) || b.contains(i) { union.push(i) }
+                    }
+                    assert hits.len() == 1 && hits[0].positions == union
+                }
+            }
+        }
+    }
+}

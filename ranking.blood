@@ -38,52 +38,104 @@ pub fn has_date_prefix(name: str) -> bool {
     true
 }
 
-priv fn fuzzy_hit(entry: Entry, index: u64, needle: Vec<std.text.Char>, now: u64) -> Option<Hit> {
-    let hours = now.saturating_sub(entry.modified).to_f64() / 3600.0
-    let recency = 3.0 / (hours + 1.0).sqrt()
-    if needle.is_empty() {
-        return .Some(Hit { index, positions: [], score: recency })
-    }
+@derive(Copy)
+priv struct Letter { folded: std.text.Char, offset: u64, boundary: bool, matched: bool = false }
 
-    let name = entry.name
-    let positions: Vec<u64> = []
-    let base: f64 = 0.0
-    let last: u64 = 0
-    // Compare whole code points and measure distances in characters, but
-    // retain byte offsets so rendering can highlight the original spelling.
+// latest[k] is one plus the rightmost possible start of a match of the
+// first k letters in the consumed text, or zero if unreachable. For a
+// fixed end a later start can only shorten the span or escape the date.
+priv struct Matcher {
+    latest: Vec<u64>
+    start: u64 = 0
+    quality: u64 = 0
+}
+
+priv fn match_quality(text: Vec<Letter>, project: u64, start: u64, end: u64, length: u64) -> u64 {
+    let gaps = end - start - length
+    let tier: u64 = if start < project { 0 }
+        else if gaps > 0 { 1 }
+        else if start == project && end == text.len() { 5 }
+        else if start == project { 4 }
+        else if text[start].boundary { 3 } else { 2 }
+    // Integer points keep sums independent of token order. A tighter
+    // span wins within a tier (up to a 255-byte basename).
+    tier * 256 + 256 - std.num.min(gaps, 255)
+}
+
+priv fn advance(mut state: Matcher, text: Vec<Letter>, project: u64, at: u64, word: Vec<std.text.Char>) {
+    // Descend so one input letter cannot satisfy two query letters.
+    let k = std.num.min(at + 1, word.len())
+    while k > 0 {
+        k -= 1
+        if text[at].folded != word[k] { continue }
+        let next = if k == 0 { at + 1 } else { state.latest[k] }
+        state.latest[k + 1] = next
+        if k + 1 != word.len() || next == 0 { continue }
+        let quality = match_quality(text, project, next - 1, at + 1, word.len())
+        if quality > state.quality {
+            state.quality = quality
+            state.start = next - 1
+        }
+    }
+}
+
+priv fn search(name: str, words: Vec<Vec<std.text.Char>>, mut positions: Vec<u64>) -> u64 {
+    let text: Vec<Letter> = []
     let offset: u64 = 0
-    let count: u64 = 0
     let boundary = true
     while offset < name.len() {
         let ch = std.text.decode_char(name, offset)
         let c = ch.c
-        if positions.len() < needle.len() && std.text.fold_char(c) == needle[positions.len()] {
-            base += 1.0
-            if boundary { base += 1.0 }
-            if !positions.is_empty() { base += 2.0 / (count - last).to_f64().sqrt() }
-            positions.push(offset)
-            last = count
-        }
-        count += 1
+        text.push(Letter { folded: std.text.fold_char(c), offset, boundary })
         offset += ch.len
         boundary = !std.text.is_alphanumeric(c)
     }
-    if positions.len() != needle.len() { return .None }
-
-    // Density and length only scale the match, not date or recency bonuses.
-    let density = needle.len().to_f64() / (last + 1).to_f64()
-    let length = 10.0 / (count.to_f64() + 10.0)
-    let date: f64 = if has_date_prefix(name) { 2.0 } else { 0.0 }
-    let score = base * density * length + date + recency
-    .Some(Hit { index, positions, score })
+    // The date, when present, is eleven ASCII characters. Keep it in
+    // the automaton for explicit date and cross-prefix queries only.
+    let project: u64 = if has_date_prefix(name) { 11 } else { 0 }
+    let points: u64 = 0
+    for word in words {
+        if word.len() > text.len() { return 0 }
+        let state = Matcher { latest: Vec.filled<u64>(word.len() + 1, 0) }
+        for at in 0..text.len() { advance(mut state, text, project, at, word) }
+        if state.quality == 0 { return 0 }
+        points += state.quality
+        // Reconstruct the earliest witness from the winning start. Tokens
+        // may overlap; emit their union in original byte order below.
+        let k: u64 = 0
+        for i in state.start..text.len() {
+            if text[i].folded == word[k] {
+                text[i].matched = true
+                k += 1
+                if k == word.len() { break }
+            }
+        }
+    }
+    for letter in text {
+        if letter.matched { positions.push(letter.offset) }
+    }
+    points
 }
 
 pub fn rank(entries: Vec<Entry>, query: str, now: u64) -> Vec<Hit> {
-    let needle: Vec<std.text.Char> = []
-    for c in query.chars() { needle.push(std.text.fold_char(c)) }
+    let words: Vec<Vec<std.text.Char>> = []
+    for part in query.split(" ") {
+        if part.is_empty() { continue }
+        let word: Vec<std.text.Char> = []
+        for c in part.chars() { word.push(std.text.fold_char(c)) }
+        words.push(move word)
+    }
     let hits: Vec<Hit> = []
     for i in 0..entries.len() {
-        if fuzzy_hit(entries[i], i, needle, now) is .Some(hit) { hits.push(move hit) }
+        let positions: Vec<u64> = []
+        let points: u64 = 0
+        if !words.is_empty() {
+            points = search(entries[i].name, words, mut positions)
+            if points == 0 { continue }
+        }
+        let hours = now.saturating_sub(entries[i].modified).to_f64() / 3600.0
+        let score = points.to_f64() + 0.5 / (hours + 1.0).sqrt()
+        hits.push(Hit { index: i, positions: move positions, score })
     }
     hits.sort_by { a, b =>
         if a.score > b.score { .Less } else if a.score < b.score { .Greater }
@@ -102,7 +154,6 @@ test "rank matches full subsequences with ASCII folding and byte offsets" {
     assert hits[0].index == 2
     assert hits[0].positions == [0, 1, 2]
     assert hits[1].positions == [3, 4, 5]
-    assert (hits[0].score - (8.0 * 10.0 / 13.0 + 0.6)).abs() < 0.000001
 }
 
 test "empty filter sorts only by recency, clamping future times" {
@@ -112,22 +163,7 @@ test "empty filter sorts only by recency, clamping future times" {
     ], "", 10800)
     assert hits.len() == 2
     assert hits[0].index == 1
-    assert hits[0].score == 3.0
-    assert hits[1].score == 1.5
     assert hits[1].positions.is_empty()
-}
-
-test "date bonus follows density, proximity, boundary and length scoring" {
-    let hits = rank([
-        Entry { name: "2025-01-0x-a-b", modified: 0 },
-        Entry { name: "2025-01-02-a-b", modified: 0 },
-    ], "ab", 0)
-    assert hits[0].index == 1
-    assert hits[0].positions == [11, 13]
-    let expected = (4.0 + 2.0 / 2.0f64.sqrt()) * (2.0 / 14.0) * (10.0 / 24.0)
-    assert (hits[0].score - expected - 5.0).abs() < 0.000001
-    assert (hits[1].score - expected - 3.0).abs() < 0.000001
-    assert !has_date_prefix("2025-01-02")
 }
 
 test "relative age changes units at the minute, hour and day" {
@@ -146,4 +182,46 @@ test "Unicode matches are case folded and never splice bytes across characters" 
     assert hits.len() == 2
     assert hits[0].positions == [2] || hits[0].positions == [3]
     assert rank([Entry { name: "àĽ", modified: 0 }], "ý", 0).is_empty()
+}
+
+test "rank prefers project exact, prefix, word start, substring and compact fuzzy in order" {
+    let hits = rank([
+        Entry { name: "a---b", modified: 999999 },
+        Entry { name: "a-b", modified: 900000 },
+        Entry { name: "xaB", modified: 800000 },
+        Entry { name: "xab-ab", modified: 700000 },
+        Entry { name: "abc", modified: 600000 },
+        Entry { name: "2025-01-01-AB", modified: 0 },
+    ], "ab", 999999)
+    assert hits.len() == 6
+    for i in 0..6 { assert hits[i].index == 5 - i }
+    assert hits[0].positions == [11, 12]
+    assert hits[2].positions == [4, 5]
+}
+
+test "rank breaks ties by recency then name, not presence of a date" {
+    let hits = rank([
+        Entry { name: "2025-01-01-ab", modified: 0 },
+        Entry { name: "ab", modified: 1 },
+        Entry { name: "2024-01-01-ab", modified: 0 },
+    ], "ab", 3600)
+    assert hits[0].index == 1 && hits[1].index == 2 && hits[2].index == 0
+    assert hits[1].score == hits[2].score
+}
+
+test "rank searches date and cross-prefix subsequences without stealing project digits" {
+    let entries: Vec<Entry> = [Entry { name: "2025-01-02-v2", modified: 0 }]
+    assert rank(entries, "2", 0)[0].positions == [12]
+    assert rank(entries, "2025 v", 0)[0].positions == [0, 1, 2, 3, 11]
+    assert rank(entries, "2v", 0)[0].positions == [9, 11]
+    assert !has_date_prefix("2025-01-02")
+}
+
+test "rank merges overlapping tokens in either order on UTF-8 boundaries" {
+    let entries: Vec<Entry> = [Entry { name: "猫Ü-🌒lab", modified: 0 }]
+    let forward = rank(entries, "猫ü 🌒l lab", 0)
+    let reverse = rank(entries, "  lab  🌒l 猫ü ", 0)
+    assert forward[0].positions == [0, 3, 6, 10, 11, 12]
+    assert forward[0].positions == reverse[0].positions
+    assert forward[0].score == reverse[0].score
 }

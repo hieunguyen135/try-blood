@@ -5,19 +5,28 @@ priv struct Session {
     entries: Vec<Entry>
     hits: Vec<Hit>
     now: u64
-    confirming: bool = false
 }
 
-priv fn dispatch(mut s: Session, key: str, rows: u64) -> Action {
+// Dispatch one command or a run of scalar insertions. Only commands can
+// observe hits, so refresh them once before the next command or paint.
+priv fn dispatch(mut s: Session, keys: Vec<str>, mut at: u64, rows: u64) -> Action {
     let before = s.state.query.clone()
-    let action = press(mut s.state, s.entries, s.hits, key, rows)
-    if s.confirming && action is .Continue && !in_dialog(s.state) { return .Cancel }
+    let start = at
+    while at < keys.len() {
+        let key = keys[at]
+        let text = std.text.next_grapheme(key, 0) == key.len()
+        if !text && at != start { break }
+        at += 1
+        let action = press(mut s.state, s.entries, s.hits, key, rows)
+        if !(action is .Continue) { return action }
+        if !text { break }
+    }
     if before != s.state.query { s.hits = rank(s.entries, s.state.query, s.now) }
-    action
+    .Continue
 }
 
 priv fn frame(s: Session, opts: Options, cols: u64, rows: u64) -> str {
-    render(s.state, s.entries, s.hits, s.now, cols, rows, opts.color)
+    render(s.state, s.entries, s.hits, s.now, cols, rows, opts.color is .Always)
 }
 
 priv fn dimension(key: str, fallback: u64) -> u64 needs { std.sys.Env } {
@@ -29,9 +38,11 @@ priv fn playback(mut s: Session, opts: Options) -> Action needs { std.sys.Stdio,
     let cols = dimension("TRY_WIDTH", 80)
     let rows = dimension("TRY_HEIGHT", 24)
     if opts.keys is .Some(spec) {
-        for key in injected(spec) {
+        let keys = injected(spec)
+        let at: u64 = 0
+        while at < keys.len() {
             let was_dialog = in_dialog(s.state)
-            let action = dispatch(mut s, key, rows)
+            let action = dispatch(mut s, keys, mut at, rows)
             if !was_dialog && in_dialog(s.state) && !opts.snapshot {
                 std.sys.Stdio.eprintln(frame(s, opts, cols, rows))
             }
@@ -39,10 +50,7 @@ priv fn playback(mut s: Session, opts: Options) -> Action needs { std.sys.Stdio,
         }
     }
     if opts.snapshot {
-        // A captured ANSI snapshot is a standalone frame for replay. Never
-        // move a live terminal to absolute home, including --and-exit on a tty.
-        let home = if opts.color && !std.sys.Stdio.is_tty(2) { "\x1b[H" } else { "" }
-        std.sys.Stdio.eprintln("$home${frame(s, opts, cols, rows)}")
+        std.sys.Stdio.eprintln(frame(s, opts, cols, rows))
     }
     .Cancel
 }
@@ -68,12 +76,33 @@ priv fn restore(move console: Console) needs { std.sys.Fs, TerminalHost } {
     TerminalHost.close(move console)
 }
 
+@derive(Copy)
+priv enum Wake { Interrupted, Idle, Readable, Eof }
+
+priv fn wake(ready: i32) -> Wake {
+    if ready < 0 { .Interrupted } else if ready == 0 { .Idle } else { .Readable }
+}
+
+// Only a bare ESC in typing mode is ambiguous. An idle resize tick must
+// never consume a partial UTF-8 scalar, CSI or paste terminator.
+priv fn waiting_escape(input: Decoder) -> bool {
+    input.mode is .Typing && input.bytes.len() == 1 && input.bytes.byte(0) == 27
+}
+
+priv fn input_step(mut input: Decoder, event: Wake, mut keys: Vec<str>) -> Action {
+    match event {
+        .Interrupted | .Eof => return .Cancel
+        .Idle => if waiting_escape(input) { drain(mut input, .Final, mut keys) }
+        .Readable => drain(mut input, .More, mut keys)
+    }
+    .Continue
+}
+
 priv fn interact(mut s: Session, opts: Options) -> Action needs { std.sys.Fs, TerminalHost } fails { std.sys.IoError } {
     let console = TerminalHost.open()?
     defer restore(move console)
     std.sys.Fs.write_all(console.fd, "\x1b[?2004h")?
-    let pasting = false
-    let buf = std.bytes.Bytes.new()
+    let input = Decoder {}
     let dirty = true
     let cols: u64 = 0
     let rows: u64 = 0
@@ -88,35 +117,36 @@ priv fn interact(mut s: Session, opts: Options) -> Action needs { std.sys.Fs, Te
             std.sys.Fs.write_all(console.fd, inline_frame(frame(s, opts, cols, rows), rows))?
             dirty = false
         }
-        // A lone escape needs a short ambiguity timeout. Otherwise wake
-        // periodically to notice resize and termination without busy waiting.
-        let timeout: i32 = if buf.is_empty() { 150 } else { 35 }
-        let ready = TerminalHost.wait(mut console.driver, timeout)?
-        if ready < 0 { return .Cancel }
-        if ready > 0 {
-            if std.sys.Fs.read_some_max(console.fd, mut buf, 4096)? == 0 { return .Cancel }
+        let timeout: i32 = if waiting_escape(input) { 35 } else { 150 }
+        let event = wake(TerminalHost.wait(mut console.driver, timeout)?)
+        let keys: Vec<str> = []
+        if event is .Readable {
+            if std.sys.Fs.read_some_max(console.fd, mut input.bytes, 4096)? == 0 { event = .Eof }
         }
-        let i: u64 = 0
-        while i < buf.len() {
-            let (key, used) = decode_key(buf, i, ready == 0)
-            if used == 0 { break }
-            i += used
-            if key.is_empty() { continue }
-            if key == "PASTE-BEGIN" { pasting = true; continue }
-            if key == "PASTE-END" { pasting = false; continue }
-            // Pasted line breaks and controls must never submit a selection.
-            if pasting && std.text.next_grapheme(key, 0) != key.len() { continue }
-            let action = dispatch(mut s, key, rows)
+        if input_step(mut input, event, mut keys) is .Cancel { return .Cancel }
+        let at: u64 = 0
+        while at < keys.len() {
+            let action = dispatch(mut s, keys, mut at, rows)
             if !(action is .Continue) { return action }
             dirty = true
         }
-        if i > 0 {
-            let tail = std.bytes.Bytes.new()
-            for j in i..buf.len() { tail.push_byte(buf.byte(j)) }
-            buf = tail
-        }
     }
     .Cancel
+}
+
+@derive(Copy)
+priv enum Source { Live, Replay }
+
+priv fn input_source(opts: Options) -> Source {
+    if opts.snapshot || opts.keys.is_some() { .Replay } else { .Live }
+}
+
+priv fn run_session(mut s: Session, opts: Options) -> Action
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, TerminalHost } fails { std.sys.IoError } {
+    match input_source(opts) {
+        .Replay => playback(mut s, opts),
+        .Live => interact(mut s, opts)?,
+    }
 }
 
 pub fn select_workspace(opts: Options, query: str, today: str, now: u64) -> Action needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, TerminalHost, Files } fails { std.sys.IoError } {
@@ -125,8 +155,7 @@ pub fn select_workspace(opts: Options, query: str, today: str, now: u64) -> Acti
     let entries = scan(opts.root)?
     let hits = rank(entries, query, now)
     let s = Session { state, entries, hits, now }
-    if opts.snapshot || opts.keys.is_some() { return playback(mut s, opts) }
-    interact(mut s, opts)?
+    run_session(mut s, opts)?
 }
 
 test "inline repaint returns to its origin without switching buffers" {
@@ -137,7 +166,6 @@ test "inline repaint returns to its origin without switching buffers" {
 
 pub fn confirm_removal(opts: Options, name: str) -> Action
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, TerminalHost } fails { std.sys.IoError } {
-    let s = Session { state: removal_prompt(name), entries: [], hits: [], now: 0, confirming: true }
-    if opts.snapshot || opts.keys.is_some() { return playback(mut s, opts) }
-    interact(mut s, opts)?
+    let s = Session { state: removal_prompt(name), entries: [], hits: [], now: 0 }
+    run_session(mut s, opts)?
 }

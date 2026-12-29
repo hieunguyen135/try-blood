@@ -4,6 +4,7 @@ import os
 import pty
 import select
 import signal
+import subprocess
 import sys
 import tempfile
 import termios
@@ -42,17 +43,24 @@ def exercise(binary, path, event):
             seen.extend(os.read(master, 65536))
 
     try:
-        until(b'Esc: Cancel')
+        until(b'cancel')
         assert b'\x1b[?25l' in seen
         if event in ('select', 'direct'):
             termios.tcsetwinsize(slave, (13, 72))
-            until(b'Esc: Cancel')
+            until(b'cancel')
             # Pasted control keys must not trigger a destructive action.
-            os.write(master, b'\x1b[200~\x04\rYES\r\x1b[201~')
-            until(b'Esc: Cancel')
-            assert b'Delete 1 directory?' not in seen
+            os.write(master, b'\x1b[2')
+            time.sleep(.065)
+            os.write(master, b'00~\x04\rYES\r\x1b[201~')
+            until(b'cancel')
+            assert b'Delete 1 workspace' not in seen
             os.write(master, b'\x15')  # clear pasted query
-            until(b'Esc: Cancel')
+            until(b'cancel')
+            os.write(master, b'\x1b[6~')
+            until(b'cancel')
+            assert b'2 / 2' in seen
+            os.write(master, b'\x1b[5~')
+            until(b'cancel')
             # Split CSI across two writes, then select the older workspace.
             os.write(master, b'\x1b[')
             time.sleep(.005)
@@ -102,29 +110,40 @@ with tempfile.TemporaryDirectory() as root:
         exercise(sys.argv[1], root, case)
     print('Inline PTY: resize, arrows, Esc, Ctrl-C, TERM, INT, HUP and QUIT OK')
 
-# Snapshot replay may position a captured frame, but never a real tty.
-with tempfile.TemporaryDirectory() as root:
+# stdout color, non-interactive activation and redirected snapshot policy.
+# Use a tty for stdout/stderr but *not* a controlling terminal: setup must
+# never open /dev/tty or wait for a key.
+def output(args, env, status=0):
     master, slave = pty.openpty()
-    termios.tcsetwinsize(slave, (24, 80))
-    pid = os.fork()
-    if not pid:
-        os.close(master)
-        os.login_tty(slave)
-        os.environ.pop('NO_COLOR', None)
-        os.execlp('bash', 'bash', '-c', '"$1" exec --path "$2" --and-exit',
-                  'snapshot', sys.argv[1], root)
     try:
+        before = termios.tcgetattr(slave)
+        result = subprocess.run(['bash', '-c', '"$@"', 'preview', sys.argv[1], *args],
+                                stdin=subprocess.DEVNULL, stdout=slave, stderr=slave,
+                                env=env, start_new_session=True, timeout=5)
+        assert result.returncode == status
+        assert termios.tcgetattr(slave) == before
         seen = bytearray()
-        while b'Cancelled.' not in seen:
-            assert select.select([master], [], [], 4)[0], seen[-300:]
+        while select.select([master], [], [], 0)[0]:
             seen.extend(os.read(master, 65536))
-        assert b'Try Directory Selection' in seen and b'\x1b[H' not in seen
-        _, status = os.waitpid(pid, 0)
-        pid = None
-        assert os.waitstatus_to_exitcode(status) == 1
+        assert b'\x1b[H' not in seen and b'?1049' not in seen and b'?25l' not in seen
+        return bytes(seen)
     finally:
-        if pid:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-        os.close(master)
         os.close(slave)
+        os.close(master)
+
+
+with tempfile.TemporaryDirectory() as home:
+    env = dict(os.environ, HOME=home, TERM='xterm-256color', SHELL='/bin/zsh')
+    env.pop('NO_COLOR', None)
+    for shell in ('zsh', 'bash', 'fish'):
+        screen = output([], dict(env, SHELL='/bin/' + shell))
+        assert b'command try init ' + shell.encode() in screen, screen
+        assert b'\x1b[' in screen and b'\x1b[0m' in screen, screen
+    assert not os.path.exists(home + '/src')
+    for args, status in [([], 0), (['--help'], 0), (['exec', '--and-exit'], 1)]:
+        assert b'\x1b[' in output(args, env, status)
+        assert b'\x1b[' not in output(args + ['--no-colors'], env, status)
+        assert b'\x1b[' not in output(args, dict(env, NO_COLOR=''), status)
+        assert b'\x1b[' not in output(args, dict(env, TERM='dumb'), status)
+        assert b'\x1b[' in output(args + ['--color'], dict(env, NO_COLOR='1'), status)
+    print('Activation, help and snapshot PTY colors OK')

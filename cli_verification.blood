@@ -1,0 +1,128 @@
+namespace tryblood
+
+// Exhaust the binary gate for each command, including options on both sides
+// of --. Only explicit exec can reach a workspace request.
+test "CLI gate and option termination" {
+    for word in ["-", "go", "path", "list", "new", "clone", "worktree", "rename", "remove", "cd", "demo"] {
+        for flag in ["-h", "--version", "--bad", "--script-fd=1", "--color"] {
+            assert route(options([word.clone()])) is .Activate
+            let direct = route(options(["exec", word.clone(), flag.clone()]))
+            match flag {
+                "-h" => { assert direct is .Help }
+                "--version" => { assert direct is .Version }
+                "--color" => { assert direct is .Exec(_) }
+                _ => { assert direct is .Error(_) }
+            }
+            let quoted = options(["exec", word.clone(), "--", flag.clone()])
+            assert route(quoted) is .Exec(_)
+            assert quoted.args[2] == flag && quoted.color is .Auto
+        }
+    }
+    assert route(options(["init", "fish"])) is .Init
+    assert route(options(["exec", "go"])) is .Exec(.Invalid(_))
+    assert route(options(["exec", "go", "x", "--paths"])) is .Exec(.Invalid(_))
+    assert route(options(["exec", "list", "--limit=0"])) is .Error(_)
+    assert route(options(["exec", "list", "--limit", "-1"])) is .Error(_)
+    assert options(["--no-colors", "--color"]).color is .Always
+    assert options(["--color", "--no-colors"]).color is .Never
+}
+
+// Every subset of a fuzzy decoy, two dated candidates and a literal match.
+// Put the exact match last to exercise precedence after ambiguity.
+test "destructive lookup never falls back to ranked selection" {
+    for mask in 0..16 {
+        let entries: Vec<Entry> = []
+        let names: Vec<str> = ["apple", "2026-01-01-app", "2026-01-02-app", "app"]
+        for i in 0..4 {
+            if (mask >> i) & 1 == 1 { entries.push(Entry { name: names[i].clone(), modified: i }) }
+        }
+        assert lookup(entries, "ap") is .Missing
+        let result = lookup(entries, "app")
+        if mask >= 8 { assert result is .Found("app") }
+        else if mask >= 6 { assert result is .Ambiguous(_, _) }
+        else if mask >= 4 { assert result is .Found("2026-01-02-app") }
+        else if mask >= 2 { assert result is .Found("2026-01-01-app") }
+        else { assert result is .Missing }
+    }
+}
+
+priv fn planned(args: Vec<str>) -> Request needs { Files } fails { std.sys.IoError } {
+    let opts = options(args)
+    opts.root = "/tries"
+    let .Exec(cmd) = route(opts) else { assert false; return .Cancel }
+    ranked(cmd, opts, scan(opts.root)?, "", 100)
+}
+
+test "ranked commands separate data and visits at every catalog size" {
+    provide { std.sys.MemFs, Files.Native } {
+        for size in 0..4 {
+            if size > 0 { std.sys.Fs.make_dir_all("/tries/demo$size")? }
+            let go = planned(["exec", "go", "demo"])?
+            let path = planned(["exec", "path"])?
+            if size == 0 {
+                assert go is .Invalid(_) && path is .Invalid(_)
+            } else {
+                let .Visit(name) = go else { assert false; return }
+                let .Data(lines) = path else { assert false; return }
+                assert lines == ["/tries/$name"]
+            }
+            assert planned(["exec", "go", "absent"])? is .Invalid(_)
+            for limit in 1..5 {
+                let .Data(paths) = planned(["exec", "list", "--limit", "$limit", "--paths"])? else { assert false; return }
+                let .Data(names) = planned(["exec", "list", "--limit=$limit"])? else { assert false; return }
+                assert names.len() == std.num.min(limit, size) && paths.len() == names.len()
+                for i in 0..names.len() { assert paths[i] == "/tries/${names[i]}" }
+            }
+        }
+    }
+}
+
+test "previous excludes only the current workspace and its descendants" {
+    let opts = Options { root: "/tries/" }
+    let entries: Vec<Entry> = [Entry { name: "ab", modified: 0 }, Entry { name: "a", modified: 1 }]
+    for cwd in ["/tries", "/tries/a", "/tries/a/sub", "/tries/ab", "/tries/ab/sub"] {
+        let .Visit(name) = ranked(.Previous, opts, entries, cwd, 1) else { assert false; return }
+        let inside = cwd == "/tries/a" || cwd == "/tries/a/sub"
+        assert name == (if inside { "ab" } else { "a" })
+        assert (ranked(.Previous, opts, entries.slice(1, 2), cwd, 1) is .Invalid(_)) == inside
+    }
+}
+
+test "collisions include dangling links and preserve the source" {
+    provide { std.sys.MemFs, Files.Native } {
+        let ws = Workspace { root: "/tries", date: "today" }
+        std.sys.Fs.make_dir_all("/tries/old")?
+        std.sys.Fs.symlink("/missing", "/tries/today-demo")?
+        assert !ws.collision(.Create("demo"))?.is_empty()
+        assert !ws.collision(.Clone("repo.git", "demo"))?.is_empty()
+        assert !ws.collision(rename_request("old", "today-demo"))?.is_empty()
+        assert ws.collision(rename_request("old", "other"))?.is_empty()
+        assert Files.exists("/tries/old")?
+    }
+}
+
+test "reserved commands reject extra operands instead of opening the picker" {
+    for word in ["rename", "remove", "worktree", "clone", "-"] {
+        for count in 0..5 {
+            let args: Vec<str> = ["exec", word.clone()]
+            for i in 0..count { args.push("arg$i") }
+            let .Exec(cmd) = route(options(args)) else { assert false; return }
+            if word == "rename" && count == 2 { assert cmd is .Rename(_, _) }
+            else if word == "remove" && count == 1 { assert cmd is .Remove(_) }
+            else if word == "worktree" && (count == 1 || count == 2) { assert cmd is .Worktree(_, _) }
+            else if word == "clone" && (count == 1 || count == 2) { assert cmd is .Clone(_, _) }
+            else if word == "-" && count == 0 { assert cmd is .Previous }
+            else { assert cmd is .Invalid(_) }
+        }
+    }
+}
+
+test "all color policies account for tty environment and explicit flags" {
+    for terminal in [true, false] {
+        for disabled in [true, false] {
+            assert use_color(.Auto, terminal, disabled) == (terminal && !disabled)
+            assert use_color(.Always, terminal, disabled)
+            assert !use_color(.Never, terminal, disabled)
+        }
+    }
+}

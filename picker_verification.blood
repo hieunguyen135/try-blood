@@ -1,9 +1,8 @@
 namespace tryblood
 
-// Bounded model checks, not sampling. Enumerate legal source states directly
-// (including marks hidden by filtering), then run the real transition. One
-// visible row makes every change of selection a scroll. Entries are in the
-// opposite order to the initial ranking; filtering by 'a' reverses it again.
+// Enumerate the product of selection, search cursor, filter and mark sets.
+// A 2-row viewport forces scrolling on every move. Larger page moves have a
+// separate check. The oracle uses names, not Focus or visible_marks().
 priv fn model_entries() -> Vec<Entry> {
     [Entry { name: "2025-01-01-ab", modified: 0 }, Entry { name: "a", modified: 1 }]
 }
@@ -11,72 +10,81 @@ priv fn model_entries() -> Vec<Entry> {
 priv fn check_frozen(before: Picker, after: Picker) {
     assert after.query == before.query && after.cursor == before.cursor
     assert after.selected == before.selected && after.offset == before.offset
-    assert after.marked.len() == before.marked.len()
-    for name in before.marked.items_view() { assert after.marked.contains(name) }
 }
 
-// Every reachable prompt in the product below must be escapable without
-// changing the underlying browser, even after typing a valid confirmation.
-// Withdraw all hits during the dialog: authority is the original snapshot.
-priv fn check_prompt(opened: Picker, entries: Vec<Entry>, visible: Vec<str>, old: str) {
-    let state = opened.clone()
-    let prefix = if old.is_empty() { "" } else if old == "a" { "2026-02-02-" } else { "2025-01-01-" }
-    assert state.draft == prefix && state.caret == prefix.len()
-    if old.is_empty() {
-        let .Confirm(names) = opened.dialog else { assert false; return }
-        assert !visible.is_empty() && names == visible
-    } else {
-        let .Rename(name) = opened.dialog else { assert false; return }
-        assert name == old
-    }
-    // Empty confirmation, unchanged date prefix, or date an undated entry.
-    let immediate = opened.clone()
-    let submit = press(mut immediate, entries, [], "ENTER", 8)
-    check_frozen(opened, immediate)
-    assert !in_dialog(immediate)
-    if old == "a" {
-        let .Rename(source, target) = submit else { assert false; return }
-        assert source == "a" && target == "2026-02-02-a"
-    } else { assert submit is .Continue }
-    for key in ["CTRL-D", "CTRL-R", "DOWN", "Y", "E", "S"] {
-        assert press(mut state, entries, [], key, 8) is .Continue
-        check_frozen(opened, state)
-        assert in_dialog(state)
-    }
-    assert state.draft == "${prefix}YES"
-    for key in ["ESC", "CTRL-C", "ENTER", "CTRL-M"] {
-        let next = state.clone()
-        let action = press(mut next, entries, [], key, 8)
-        check_frozen(opened, next)
-        assert !in_dialog(next)
-        if key == "ESC" || key == "CTRL-C" {
-            assert action is .Continue
-        } else if old.is_empty() {
-            let .Delete(names) = action else { assert false; return }
-            assert names == visible
-        } else {
-            let .Rename(source, target) = action else { assert false; return }
-            assert source == old && target == "${prefix}YES"
+priv fn check_marks(state: Picker, expected: Set<str>) {
+    if expected.len() == 0 { assert state.mode is .Browse; return }
+    let .Marking(actual) = state.mode else { assert false; return }
+    assert actual.len() == expected.len()
+    for item in expected.items_view() { assert actual.contains(item) }
+}
+
+priv fn check_review(opened: Picker, entries: Vec<Entry>, visible: Vec<str>, marks: Set<str>) {
+    let .Review(.Selection(_), names, field, _) = opened.mode else { assert false; return }
+    assert names == visible && !names.is_empty() && field.text.is_empty() && field.at == 0
+    // Remove all search hits: the authority is the original prompt snapshot.
+    for reply in ["", "YES", "yes", " YES"] {
+        let draft = opened.clone()
+        for key in injected(reply) { assert press(mut draft, entries, [], key, 2) is .Continue }
+        for key in ["ESC", "CTRL-C", "ENTER", "CTRL-M"] {
+            let state = draft.clone()
+            let action = press(mut state, entries, [], key, 2)
+            check_frozen(opened, state)
+            if reply == "YES" && (key == "ENTER" || key == "CTRL-M") {
+                let .Delete(items) = action else { assert false; return }
+                assert items == visible && state.mode is .Finished
+                assert press(mut state, entries, [], "ENTER", 2) is .Cancel
+            } else {
+                assert action is .Continue
+                check_marks(state, marks)
+            }
         }
     }
 }
 
-priv fn check_browser(before: Picker, entries: Vec<Entry>, hits: Vec<Hit>, key: str) {
+priv fn check_browser(before: Picker, marks: Set<str>, entries: Vec<Entry>, hits: Vec<Hit>, key: str) {
     let next = before.clone()
-    let action = press(mut next, entries, hits, key, 8)
+    let action = press(mut next, entries, hits, key, 2)
     let i = before.selected
     let selected = if i < hits.len() { entries[hits[i].index].name.clone() } else { "" }
-    let cancel = key == "ESC" || key == "CTRL-C"
-    let enter = key == "ENTER" || key == "CTRL-M"
-    let marked = before.marked.len() > 0
-    for entry in entries {
-        let toggle = key == "CTRL-D" && entry.name == selected
-        let expected = !cancel && (before.marked.contains(entry.name) != toggle)
-        assert next.marked.contains(entry.name) == expected
+    let marking = marks.len() > 0
+    if key == "ESC" || key == "CTRL-C" {
+        if marking { assert action is .Continue && next.mode is .Browse }
+        else { assert action is .Cancel && next.mode is .Finished }
+        return
     }
-    assert next.marked.len() <= entries.len()
-    for name in next.marked.items_view() { assert name == entries[0].name || name == entries[1].name }
-    // The query domain here is empty or one ASCII byte.
+    if key == "ENTER" || key == "CTRL-M" {
+        if marking {
+            let visible: Vec<str> = []
+            for hit in hits {
+                let name = entries[hit.index].name
+                if marks.contains(name) { visible.push(name.clone()) }
+            }
+            assert action is .Continue
+            if visible.is_empty() { check_marks(next, marks) }
+            else { check_review(next, entries, visible, marks) }
+        } else if !selected.is_empty() {
+            let .Enter(name) = action else { assert false; return }
+            assert name == selected && next.mode is .Finished
+        } else if before.query.trim().is_empty() { assert action is .Cancel && next.mode is .Finished }
+        else {
+            let .Create(name) = action else { assert false; return }
+            assert name == before.query && next.mode is .Finished
+        }
+        return
+    }
+    assert action is .Continue
+    if key == "CTRL-R" && !marking && !selected.is_empty() {
+        let .Renaming(old, field) = next.mode else { assert false; return }
+        assert old == selected && field.at == 11
+        assert field.text == if old == "a" { "2026-02-02-" } else { "2025-01-01-" }
+        assert press(mut next, entries, [], "ESC", 2) is .Continue && next.mode is .Browse
+        check_frozen(before, next)
+        return
+    }
+    let expected = marks.clone()
+    if key == "CTRL-D" && !selected.is_empty() && !expected.remove(selected) { let _ = expected.insert(selected.clone()) }
+    check_marks(next, expected)
     let at = before.cursor
     let end = before.query.len()
     let edited = next.query != before.query
@@ -86,99 +94,69 @@ priv fn check_browser(before: Picker, entries: Vec<Entry>, hits: Vec<Hit>, key: 
         "BACKSPACE" | "CTRL-U" => { assert next.query == before.query[at..end] && next.cursor == 0 }
         "a" | "b" | "x" | "SPACE" => {
             let ch = if key == "SPACE" { " " } else { key.clone() }
-            assert next.query == "${before.query[0..at]}$ch${before.query[at..end]}"
-            assert next.cursor == at + 1
+            assert next.query == "${before.query[0..at]}$ch${before.query[at..end]}" && next.cursor == at + 1
         }
         _ => { assert !edited && next.cursor == at }
     }
-    let count = if edited { rank(entries, next.query, 1).len() } else { hits.len() }
-    let last = if next.query.is_empty() { count.saturating_sub(1) } else { count }
-    assert next.cursor <= next.query.len()
-    assert next.selected <= last && next.offset == next.selected
-    let expected = if edited { 0 } else if key == "DOWN" { std.num.min(i + 1, last) }
-        else if key == "UP" { i.saturating_sub(1) } else { i }
-    assert next.selected == expected
-    if enter && marked {
-        let visible: Vec<str> = []
-        for hit in hits {
-            let name = entries[hit.index].name
-            if before.marked.contains(name) { visible.push(name.clone()) }
-        }
-        assert action is .Continue
-        if visible.is_empty() { assert !in_dialog(next) }
-        else { check_prompt(next, entries, visible, "") }
-    } else if key == "CTRL-R" && !selected.is_empty() {
-        assert action is .Continue
-        check_prompt(next, entries, [], selected)
-    } else {
-        assert !in_dialog(next)
-        if cancel && !marked { assert action is .Cancel }
-        else if enter && !selected.is_empty() {
-            let .Enter(name) = action else { assert false; return }
-            assert name == selected
-        } else if enter && before.query.trim().is_empty() { assert action is .Cancel }
-        else if enter {
-            let .Create(name) = action else { assert false; return }
-            assert name == before.query
-        } else { assert action is .Continue }
-    }
+    let extra = !marking && !before.query.trim().is_empty()
+    let last = if extra { hits.len() } else { hits.len().saturating_sub(1) }
+    let position = if edited { 0 } else if key == "DOWN" || key == "PAGEDOWN" { std.num.min(i + 1, last) }
+        else if key == "UP" || key == "PAGEUP" { i.saturating_sub(1) }
+        else if key == "TAB" && extra { if i == last { 0 } else { last } } else { i }
+    assert next.selected == position && next.offset == position && next.cursor <= next.query.len()
 }
 
-test "bounded picker: all selections, cursors, mark subsets and prompt snapshots" {
+test "bounded picker: all legal browser positions and hidden mark sets" {
     let entries = model_entries()
     let keys = ["UP", "DOWN", "LEFT", "RIGHT", "BACKSPACE", "CTRL-U", "a", "b", "x", "SPACE",
-        "CTRL-R", "CTRL-D", "ESC", "CTRL-C", "ENTER", "CTRL-M"]
+        "CTRL-R", "CTRL-D", "ESC", "CTRL-C", "ENTER", "CTRL-M", "TAB", "PAGEUP", "PAGEDOWN"]
     let edges: u64 = 0
     for query in ["", "a", "b", "x", " "] {
         let hits = rank(entries, query, 1)
-        let rows = if query.is_empty() { hits.len() } else { hits.len() + 1 }
-        // No catalog: selection zero is also the sentinel for no rows.
         for cursor in 0..=query.len() {
-            let empty = Picker { query: query.clone(), cursor }
             for key in keys {
-                check_browser(empty, [], [], key)
+                check_browser(Picker { query: query.clone(), cursor }, Set.new(), [], [], key)
                 edges += 1
             }
-        }
-        for selected in 0..rows {
-            for cursor in 0..=query.len() {
-                for mask in 0..4 {
-                    // Stale confirmation text must never authorize a new operation.
-                    let state = Picker { query: query.clone(), cursor, selected, offset: selected,
-                        today: "2026-02-02", draft: "YES", caret: 3 }
-                    if mask % 2 == 1 { let _ = state.marked.insert(entries[0].name.clone()) }
-                    if mask >= 2 { let _ = state.marked.insert(entries[1].name.clone()) }
-                    for key in keys {
-                        check_browser(state, entries, hits, key)
-                        edges += 1
-                    }
+            for mask in 0..4 {
+                let marks: Set<str> = Set.new()
+                if mask % 2 == 1 { let _ = marks.insert(entries[0].name.clone()) }
+                if mask >= 2 { let _ = marks.insert(entries[1].name.clone()) }
+                let count = if mask == 0 && !query.trim().is_empty() { hits.len() + 1 } else { std.num.max(hits.len(), 1) }
+                for selected in 0..count {
+                    let mode: Mode = if mask == 0 { .Browse } else { .Marking(marks.clone()) }
+                    let state = Picker { query: query.clone(), cursor, selected, offset: selected, today: "2026-02-02", mode }
+                    for key in keys { check_browser(state, marks, entries, hits, key); edges += 1 }
                 }
             }
         }
     }
-    assert edges == 1168 // (64 two-entry + 9 empty-catalog states) x 16 keys
+    assert edges == 69 * 19
 }
 
-// At EVERY prefix of the bounded edit tree, check both submission keys.
-// Keep an independent ASCII end-edit oracle, not the picker's draft.
 priv fn check_edits(state: Picker, entries: Vec<Entry>, keys: Vec<str>, text: str, depth: u64, deleting: bool) -> u64 {
-    assert state.draft == text && state.caret == text.len()
+    match state.mode {
+        .Renaming(_, field) | .Review(_, _, field, _) => { assert field.text == text && field.at == text.len() }
+        _ => assert false
+    }
     for key in ["CTRL-M", "ENTER", "ESC", "CTRL-C"] {
         let next = state.clone()
         let action = press(mut next, entries, [], key, 8)
-        assert !in_dialog(next)
         check_frozen(state, next)
         let target = text.trim().replace(" ", "-")
-        if key == "ESC" || key == "CTRL-C" {
-            assert action is .Continue
-        } else if deleting && text == "YES" {
-            let .Delete(names) = action else { assert false; return 0 }
-            assert names == ["a"]
-        } else if deleting || target.is_empty() || target.contains("/") || target == "." || target == ".." || target == "a" {
-            assert action is .Continue
+        let cancel = key == "ESC" || key == "CTRL-C"
+        if deleting {
+            if !cancel && text == "YES" {
+                let .Delete(names) = action else { assert false; return 0 }
+                assert names == ["a"]
+            } else { assert action is .Cancel }
+            assert next.mode is .Finished
+        } else if cancel { assert action is .Continue && next.mode is .Browse }
+        else if target.is_empty() || target.contains("/") || target == "." || target == ".." || target == "a" {
+            assert action is .Continue && next.mode is .Renaming(_, _) && !next.notice.is_empty()
         } else {
             let .Rename(old, name) = action else { assert false; return 0 }
-            assert old == "a" && name == target
+            assert old == "a" && name == target && next.mode is .Finished
         }
     }
     let prefixes: u64 = 1
@@ -203,4 +181,50 @@ test "bounded picker: exact deletion and safe rename at every edit prefix" {
     let rename = picker("")
     assert press(mut rename, entries, rank(entries, "", 1), "CTRL-R", 8) is .Continue
     assert check_edits(rename, entries, [".", "/", "a", "x", "SPACE", "BACKSPACE"], "", 3, false) == 259
+}
+
+test "review paging and resize preserve exactly the frozen deletion snapshot" {
+    let entries: Vec<Entry> = []
+    let marks: Set<str> = Set.new()
+    for n in 0..11 {
+        entries.push(Entry { name: "work$n", modified: 100 - n })
+        let _ = marks.insert("work$n")
+    }
+    let hits = rank(entries, "", 100)
+    let original = visible_marks(entries, hits, marks)
+    let state = Picker { query: "", cursor: 0, mode: .Marking(move marks) }
+    assert press(mut state, entries, hits, "ENTER", 6) is .Continue
+    for rows in 1..18 {
+        for key in ["PAGEDOWN", "DOWN", "UP", "PAGEUP", "PAGEDOWN"] {
+            assert press(mut state, [], [], key, rows) is .Continue
+            let .Review(_, frozen, _, pos) = state.mode else { assert false; return }
+            assert frozen == original && pos < original.len()
+            let body = render(state, [], [], 100, 64, rows, false)
+            assert body.lines().len() <= rows
+            if rows > 3 { assert body.contains(original[pos]) }
+        }
+    }
+    for c in ["Y", "E", "S"] { assert press(mut state, [], [], c, 8) is .Continue }
+    let .Delete(names) = press(mut state, [], [], "ENTER", 8) else { assert false; return }
+    assert names == original
+    for key in ["CTRL-D", "ENTER", "Y", "E", "S", "ENTER"] {
+        assert press(mut state, entries, hits, key, 8) is .Cancel
+    }
+}
+
+test "page movement clamps to matches and tab toggles creation without submission" {
+    let entries: Vec<Entry> = []
+    for n in 0..20 { entries.push(Entry { name: "work$n", modified: n }) }
+    let hits = rank(entries, "work", 100)
+    for rows in 1..25 {
+        let state = picker("work")
+        let height = list_height(rows)
+        for key in ["PAGEDOWN", "PAGEUP", "TAB", "TAB", "PAGEDOWN", "PAGEDOWN", "PAGEDOWN"] {
+            let old = state.selected
+            assert press(mut state, entries, hits, key, rows) is .Continue
+            let expected = if key == "TAB" { if old == 20 { 0 } else { 20 } }
+                else if key == "PAGEUP" { old.saturating_sub(height) } else { std.num.min(20, old + height) }
+            assert state.selected == expected && state.offset <= expected && expected < state.offset + height
+        }
+    }
 }

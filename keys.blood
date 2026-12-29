@@ -1,81 +1,140 @@
 namespace tryblood
 
-// Return the key and consumed byte count. A zero count requests more input:
-// terminal reads can split both UTF-8 characters and CSI sequences.
-pub fn decode_key(buf: std.bytes.Bytes, at: u64, flush: bool) -> (str, u64) {
-    let b = buf.byte(at)
+// The wire grammar distinguishes commands from single Unicode scalars before
+// paste filtering. Never interpret a run of pasted text as a key name.
+priv enum Token { Pending, Ignore, Begin, End, Command(str), Scalar(str) }
+@derive(Copy)
+priv enum Boundary { More, Final }
+
+priv fn escape(buf: std.bytes.Bytes, at: u64, boundary: Boundary) -> (Token, u64) {
     let left = buf.len() - at
-    if b == 27 {
-        if left == 1 { return ("ESC", if flush { 1 } else { 0 }) }
-        if buf.byte(at + 1) != '[' && buf.byte(at + 1) != 'O' { return ("ESC", 1) }
-        let i: u64 = 2
-        while i < left && i < 32 {
-            let last = buf.byte(at + i)
-            if last >= 64 && last <= 126 {
-                if last == '~' && i == 5 && buf.byte(at + 2) == '2' && buf.byte(at + 3) == '0' {
-                    if buf.byte(at + 4) == '0' { return ("PASTE-BEGIN", 6) }
-                    if buf.byte(at + 4) == '1' { return ("PASTE-END", 6) }
-                }
-                let key = match last {
-                    'A' => "UP", 'B' => "DOWN", 'C' => "RIGHT", 'D' => "LEFT",
-                    'H' => "HOME", 'F' => "END",
-                    '~' => match buf.byte(at + 2) {
-                        '3' => "DELETE", '1' => "HOME", '4' => "END", _ => "",
-                    },
-                    _ => "",
-                }
-                return (key, i + 1)
-            }
-            i += 1
-        }
-        return ("", if flush || i == 32 { i } else { 0 })
+    if left == 1 {
+        if boundary is .More { return (.Pending, 0) }
+        return (.Command("ESC"), 1)
     }
-    if b == 13 { return ("ENTER", 1) }
-    if b == 127 || b == 8 { return ("BACKSPACE", 1) }
-    if b == 9 { return ("TAB", 1) }
+    let prefix = buf.byte(at + 1)
+    if prefix != '[' && prefix != 'O' { return (.Command("ESC"), 1) }
+    let i: u64 = 2
+    while i < left && i < 32 {
+        let last = buf.byte(at + i)
+        // Resynchronize on a new control or non-ASCII character.
+        if last < 32 || last > 126 { return (.Ignore, i) }
+        if last >= 64 {
+            if last == '~' && prefix == '[' && i == 5 && buf.byte(at + 2) == '2' && buf.byte(at + 3) == '0' {
+                if buf.byte(at + 4) == '0' { return (.Begin, 6) }
+                if buf.byte(at + 4) == '1' { return (.End, 6) }
+            }
+            let key = match last {
+                'A' => "UP", 'B' => "DOWN", 'C' => "RIGHT", 'D' => "LEFT",
+                'H' => "HOME", 'F' => "END",
+                '~' => if i == 3 { match buf.byte(at + 2) {
+                    '3' => "DELETE", '1' => "HOME", '4' => "END",
+                    '5' => "PAGEUP", '6' => "PAGEDOWN", _ => "",
+                } } else { "" },
+                _ => "",
+            }
+            if key.is_empty() { return (.Ignore, i + 1) }
+            return (.Command(key), i + 1)
+        }
+        i += 1
+    }
+    if boundary is .Final || i == 32 { return (.Ignore, i) }
+    (.Pending, 0)
+}
+
+priv fn decode(buf: std.bytes.Bytes, at: u64, boundary: Boundary) -> (Token, u64) {
+    let b = buf.byte(at)
+    if b == 27 { return escape(buf, at, boundary) }
+    if b == 13 { return (.Command("ENTER"), 1) }
+    if b == 127 || b == 8 { return (.Command("BACKSPACE"), 1) }
+    if b == 9 { return (.Command("TAB"), 1) }
     if b > 0 && b <= 26 {
         let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         let n = b.to_u64()
-        return ("CTRL-${letters[n - 1..n]}", 1)
+        return (.Command("CTRL-${letters[n - 1..n]}"), 1)
     }
-    if b < 32 || (b >= 128 && b < 194) || b > 244 { return ("", 1) }
+    if b < 32 || (b >= 128 && b < 194) || b > 244 { return (.Ignore, 1) }
     let size: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
-    if left < size { return ("", if flush { 1 } else { 0 }) }
     let piece = std.bytes.Bytes.new()
-    for i in 0..size { piece.push_byte(buf.byte(at + i)) }
-    (piece.to_str() ?? "", size)
+    piece.push_byte(b)
+    for i in 1..size {
+        if i >= buf.len() - at {
+            if boundary is .Final { return (.Ignore, i) }
+            return (.Pending, 0)
+        }
+        let next = buf.byte(at + i)
+        if next < 128 || next > 191 { return (.Ignore, i) }
+        piece.push_byte(next)
+    }
+    let scalar = piece.to_str() ?? ""
+    if scalar.is_empty() { return (.Ignore, size) }
+    (.Scalar(scalar), size)
+}
+
+// Single-token inspection for the decoder properties.
+priv fn decode_key(buf: std.bytes.Bytes, at: u64, flush: bool) -> (str, u64) {
+    let (token, used) = decode(buf, at, if flush { .Final } else { .More })
+    let name = match token {
+        .Begin => "PASTE-BEGIN", .End => "PASTE-END",
+        .Command(key) => key.clone(), .Scalar(text) => text.clone(), _ => "",
+    }
+    (name, used)
+}
+
+@derive(Copy)
+priv enum PasteMode { Typing, Paste(u64) }
+priv struct Decoder {
+    mode: PasteMode = .Typing
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn accept(mut mode: PasteMode, token: Token, mut keys: Vec<str>) {
+    match token {
+        .Begin => mode = match mode { .Typing => .Paste(1), .Paste(depth) => .Paste(depth + 1) }
+        .End => if mode is .Paste(depth) {
+            mode = if depth == 1 { .Typing } else { .Paste(depth - 1) }
+        }
+        .Scalar(text) => keys.push(text.clone())
+        .Command(key) => if mode is .Typing { keys.push(key.clone()) }
+        _ => {}
+    }
+}
+
+priv fn drain(mut input: Decoder, boundary: Boundary, mut keys: Vec<str>) {
+    let at: u64 = 0
+    while at < input.bytes.len() {
+        let (token, used) = decode(input.bytes, at, boundary)
+        if token is .Pending { break }
+        accept(mut input.mode, token, mut keys)
+        at += used
+    }
+    if at > 0 {
+        let tail = std.bytes.Bytes.new()
+        for j in at..input.bytes.len() { tail.push_byte(input.bytes.byte(j)) }
+        input.bytes = tail
+    }
+}
+
+priv fn symbolic(word: str) -> Token {
+    let token = std.text.ascii_upper_str(word)
+    let names: Vec<str> = ["UP", "DOWN", "LEFT", "RIGHT", "PAGEUP", "PAGEDOWN", "TAB", "BACKSPACE", "ENTER", "ESC", "HOME", "END", "DELETE"]
+    if names.contains(token) || (token.starts_with("CTRL-") && token.len() == 6) { return .Command(token) }
+    match token {
+        "RETURN" => .Command("ENTER"), "ESCAPE" => .Command("ESC"),
+        "SPACE" => .Scalar(" "), "BS" => .Command("BACKSPACE"),
+        "PASTE-BEGIN" => .Begin, "PASTE-END" => .End, _ => .Ignore,
+    }
 }
 
 pub fn injected(spec: str) -> Vec<str> {
     let keys: Vec<str> = []
-    let names: Vec<str> = ["UP", "DOWN", "LEFT", "RIGHT", "TAB", "BACKSPACE", "ENTER", "ESC", "HOME", "END", "DELETE"]
+    let input = Decoder {}
     for word in spec.split(",") {
-        let token = std.text.ascii_upper_str(word)
-        if names.contains(token) || (token.starts_with("CTRL-") && token.len() == 6) {
-            keys.push(token.clone())
-        } else if token == "RETURN" { keys.push("ENTER") }
-        else if token == "ESCAPE" { keys.push("ESC") }
-        else if token == "SPACE" { keys.push(" ") }
-        else if token == "BS" { keys.push("BACKSPACE") }
-        else {
-            let buf = std.bytes.Bytes.new()
-            if word.starts_with("TYPE=") { buf.push_str(word[5..word.len()]) } else { buf.push_str(word) }
-            let i: u64 = 0
-            while i < buf.len() {
-                let (key, used) = decode_key(buf, i, true)
-                if !key.is_empty() { keys.push(key) }
-                i += used
-            }
-        }
+        let token = symbolic(word)
+        if token is .Ignore {
+            if word.starts_with("TYPE=") { input.bytes.push_str(word[5..word.len()]) } else { input.bytes.push_str(word) }
+            drain(mut input, .Final, mut keys)
+        } else { accept(mut input.mode, token, mut keys) }
     }
     keys
-}
-
-test "injected text, CSI and symbolic key names share one alphabet" {
-    let keys = injected("猫z,ctrl-r,\x1b[A\r")
-    assert keys.len() == 5
-    assert keys[0] == "猫"
-    assert keys[2] == "CTRL-R"
-    assert keys[3] == "UP"
-    assert keys[4] == "ENTER"
 }

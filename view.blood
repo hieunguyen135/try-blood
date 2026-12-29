@@ -1,0 +1,236 @@
+namespace tryblood
+// All width calculations are made before adding SGR. Never copy terminal
+// controls from a path, even when color is off.
+priv fn display_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if printable(c) { std.text.push_char(mut out, c) } else { out.push("�") }
+    }
+    out
+}
+
+priv fn clipped(text: str, width: u64) -> str {
+    if width == 0 { return "" }
+    if std.text.str_width(text) <= width { return text.clone() }
+    let pos: u64 = 0
+    let used: u64 = 0
+    while pos < text.len() {
+        let end = std.text.next_grapheme(text, pos)
+        used += std.text.grapheme_width(text[pos..end])
+        if used >= width { break }
+        pos = end
+    }
+    "${text[0..pos]}…"
+}
+
+priv fn paint(text: str, style: str, color: bool) -> str {
+    if !color || text.is_empty() || style.is_empty() { return text.clone() }
+    "\x1b[${style}m$text\x1b[0m"
+}
+
+priv fn prompt(label: str, text: str, cursor: u64, placeholder: str, cols: u64, color: bool) -> str {
+    let prefix = if std.text.str_width(label) < cols { label.clone() } else { "" }
+    let room = cols - std.text.str_width(prefix)
+    let out = paint(prefix, "1;38;5;215", color)
+    let before = display_text(text[0..cursor])
+    let start = before.len()
+    let used: u64 = 0
+    while start > 0 {
+        let prev = std.text.prev_grapheme(before, start)
+        let width = std.text.grapheme_width(before[prev..start])
+        if used + width >= room { break }
+        used += width
+        start = prev
+    }
+    out.push(before[start..before.len()])
+    let rest = display_text(text[cursor..text.len()])
+    if !color {
+        out.push("▏")
+        out.push(clipped(rest, room - used - 1))
+        return out
+    }
+    if placeholder.starts_with(text) { rest.push(display_text(placeholder[text.len()..placeholder.len()])) }
+    if rest.is_empty() { rest = " " }
+    let tail = clipped(rest, room - used)
+    if !tail.is_empty() {
+        let next = std.text.next_grapheme(tail, 0)
+        out.push(paint(tail[0..next].clone(), "7", color))
+        out.push(paint(tail[next..tail.len()].clone(), "38;5;245", color && cursor == text.len()))
+    }
+    out
+}
+
+// One palette, with all state also encoded in text for monochrome terminals.
+priv const AMBER: str = "1;38;5;215"
+priv const MUTE: str = "38;5;245"
+priv const MINT: str = "1;38;5;115"
+priv const CORAL: str = "1;38;5;210"
+
+
+priv fn search_line(state: Picker, entries: Vec<Entry>, hits: Vec<Hit>, cols: u64, color: bool) -> str {
+    let count = if entries.is_empty() { "" } else if state.query.is_empty() { "${entries.len()} recent" }
+        else { "${hits.len()} of ${entries.len()}" }
+    if state.selected > 0 && state.selected < hits.len() { count = "${state.selected + 1} / ${hits.len()}" }
+    if state.mode is .Marking(marks) { count = "${marks.len()} marked" }
+    if cols < 36 || std.text.str_width(state.query) + count.len() + 14 >= cols { count = "" }
+    let right = if count.is_empty() { "" } else { "  $count " }
+    let label = if cols >= 18 { "  try  /  " } else { "/ " }
+    let ghost = if state.query.is_empty() && color { "Find or create…" } else { "" }
+    let room = cols - right.len()
+    let left = prompt(label, state.query, state.cursor, ghost, room, color)
+    if right.is_empty() { return left }
+    let plain = if !color { left.clone() } else if !ghost.is_empty() { "$label$ghost" }
+        else if state.cursor == state.query.len() { "$label${display_text(state.query)} " } else { "$label${display_text(state.query)}" }
+    let pad = std.text.repeat(" ", room.saturating_sub(std.text.str_width(plain)))
+    "$left$pad${paint(right, MUTE, color)}"
+}
+
+// Name first. Creation date and relative last-use occupy stable columns;
+// lose metadata before squeezing the name on a narrow terminal.
+priv fn result_line(entry: Entry, hit: Hit, now: u64, cols: u64, selected: bool, marked: bool, color: bool) -> str {
+    let marker = if selected && marked { " › × " } else if marked { "   × " } else if selected { " ›   " } else { "     " }
+    if cols < 14 { marker = if marked { "× " } else if selected { "› " } else { "  " } }
+    let inset = std.text.str_width(marker)
+    if cols <= inset { return clipped(marker, cols) }
+    let dated = cols >= 52 && has_date_prefix(entry.name) && entry.name.len() > 11
+    let start: u64 = if dated { 11 } else { 0 }
+    let date = if dated { entry.name[0..10].clone() } else { "          " }
+    let age_text = age(entry.modified, now)
+    let age_col = "${std.text.repeat(" ", 10 - std.num.min(age_text.len(), 10))}$age_text "
+    let suffix = if cols >= 52 { "   $date  $age_col" } else if cols >= 31 { "  $age_col" } else { "" }
+    let room = cols - inset - suffix.len()
+    let raw = display_text(entry.name[start..entry.name.len()])
+    let name = clipped(raw, room)
+    let palette = if marked { CORAL } else { AMBER }
+    let out = paint(marker, palette, color)
+    let base = if selected { "1" } else { "" }
+    let pos: u64 = 0
+    let original = start
+    let run: u64 = 0
+    let style = base.clone()
+    while pos < name.len() {
+        let next = std.text.next_grapheme(name, pos)
+        let end = if original < entry.name.len() { std.text.next_grapheme(entry.name, original) } else { original }
+        let matched = for offset in hit.positions { if original <= offset && offset < end { break true } } else { false }
+        let ink = if matched { "1;4;38;5;215" } else { base }
+        if ink != style {
+            out.push(paint(name[run..pos].clone(), style, color))
+            style = ink.clone()
+            run = pos
+        }
+        original = end
+        pos = next
+    }
+    out.push(paint(name[run..name.len()].clone(), style, color))
+    if !suffix.is_empty() || selected {
+        out.push(std.text.repeat(" ", room.saturating_sub(std.text.str_width(name))))
+        let date_match = dated && !hit.positions.is_empty() && hit.positions[0] < 11
+        out.push(paint(suffix, if date_match { AMBER } else if selected { "38;5;250" } else { MUTE }, color))
+    }
+    if selected && color {
+        let highlight = if marked { "\x1b[48;5;52;38;5;255m" } else { "\x1b[48;5;236;38;5;255m" }
+        let body = out.replace("\x1b[0m", "\x1b[0m$highlight")
+        return "$highlight$body\x1b[0m"
+    }
+    out
+}
+
+priv fn footer(state: Picker, entries: Vec<Entry>, hits: Vec<Hit>, cols: u64, color: bool) -> str {
+    if !state.notice.is_empty() { return paint(clipped("  ${state.notice}", cols), CORAL, color) }
+    if state.mode is .Marking(marks) {
+        let n = visible_marks(entries, hits, marks).len()
+        let text = if n == 0 { "  esc clear marks   ·   all marks filtered out" }
+            else { "  enter review $n   ^D toggle   esc clear marks" }
+        return paint(clipped(text, cols), CORAL, color)
+    }
+    let verb = match focus(state, entries, hits, state.selected) {
+        .Empty => "type a name to start",
+        .Invalid(_) => "edit name",
+        .New(_) => "enter create",
+        .Existing(_) => "enter open",
+    }
+    let hints = "  $verb"
+    let extra = if state.selected < hits.len() {
+        if state.query.is_empty() { "   ↑↓ move   ^R rename   ^D mark" } else { "   tab new   ^R rename   ^D mark" }
+    } else if !hits.is_empty() { "   tab matches" } else { "" }
+    if hints.len() + extra.len() + 13 <= cols { hints.push(extra) }
+    if hints.len() + 13 <= cols { hints.push("   esc cancel") }
+    if !color || std.text.str_width(hints) > cols { return clipped(hints, cols) }
+    let segments: Vec<str> = []
+    for item in hints.trim().split("   ") {
+        let key = item.find(" ") ?? item.len()
+        segments.push("${paint(item[0..key].clone(), "1", true)}${paint(item[key..item.len()].clone(), MUTE, true)}")
+    }
+    "  ${std.text.join(segments, "   ")}"
+}
+
+priv fn dialog_view(state: Picker, cols: u64, rows: u64, color: bool) -> str {
+    let lines: Vec<str> = []
+    let input = ""
+    let hint = "  enter rename   esc cancel"
+    match state.mode {
+        .Renaming(old, field) => {
+            lines.push(paint(clipped("  rename  /  ${display_text(old)}", cols), AMBER, color))
+            input = prompt("  to  /  ", field.text, field.at, "", cols, color)
+        }
+        .Review(_, names, field, page) => {
+            let noun = if names.len() == 1 { "workspace" } else { "workspaces" }
+            lines.push(paint(clipped("  Delete ${names.len()} $noun permanently?", cols), CORAL, color))
+            let slots = rows.saturating_sub(3)
+            let start = std.num.min(page, names.len().saturating_sub(slots))
+            let end = std.num.min(start + slots, names.len())
+            for i in start..end { lines.push(clipped("    ${display_text(names[i])}", cols)) }
+            input = prompt(if cols > 22 { "  Type YES  /  " } else { "YES: " }, field.text, field.at, "", cols, color)
+            hint = if field.text == "YES" { "  enter delete permanently   esc cancel" }
+                else if names.len() > slots { "  ↑↓ review ${start + 1}–$end of ${names.len()}   esc cancel" }
+                else { "  esc cancel   ·   cannot be undone" }
+        }
+        _ => return ""
+    }
+    if rows == 1 { return input }
+    lines.push(move input)
+    if lines.len() < rows {
+        if !state.notice.is_empty() { hint = "  ${state.notice}" }
+        lines.push(paint(clipped(hint, cols), if state.notice.is_empty() { MUTE } else { CORAL }, color))
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn render(state: Picker, entries: Vec<Entry>, hits: Vec<Hit>, now: u64, cols: u64, rows: u64, color: bool) -> str {
+    if rows == 0 || cols == 0 || state.mode is .Finished { return "" }
+    if in_dialog(state) { return dialog_view(state, cols, rows, color) }
+    let width = std.num.min(cols, 100)
+    let lines: Vec<str> = [search_line(state, entries, hits, width, color)]
+    if rows == 1 { return lines[0].clone() }
+    let rule = paint(std.text.repeat("─", width), "38;5;240", color)
+    if rows >= 6 { lines.push(rule.clone()) }
+    let height = list_height(rows)
+    let total = if state.mode is .Marking(_) || state.query.trim().is_empty() { hits.len() } else { hits.len() + 1 }
+    let first = std.num.min(first_visible(state, height), total.saturating_sub(height))
+    for i in first..first + height {
+        let selected = i == state.selected
+        if i < hits.len() {
+            let hit = hits[i]
+            let entry = entries[hit.index]
+            let marked = false
+            if state.mode is .Marking(marks) { marked = marks.contains(entry.name) }
+            lines.push(result_line(entry, hit, now, width, selected, marked, color))
+        } else {
+            if state.mode is .Marking(_) {
+                if hits.is_empty() { lines.push(clipped("  No marked workspaces match", width)) }
+                break
+            }
+            let arrow = if selected { " › " } else { "   " }
+            match focus(state, entries, hits, i) {
+                .New(name) => lines.push(paint(clipped("$arrow+ $name", width), MINT, color)),
+                .Invalid(msg) => lines.push(paint(clipped("$arrow! $msg", width), CORAL, color)),
+                .Empty => if hits.is_empty() { lines.push(clipped("  No workspaces yet. Try typing a project name.", width)) },
+                _ => {}
+            }
+            break
+        }
+    }
+    if rows >= 6 { lines.push(rule.clone()) }
+    if rows >= 4 { lines.push(footer(state, entries, hits, width, color)) }
+    std.text.join(lines, "\n")
+}

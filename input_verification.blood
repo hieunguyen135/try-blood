@@ -1,0 +1,87 @@
+namespace tryblood
+
+test "replay and wire commands share an alphabet and paste gate" {
+    let expected: Vec<str> = ["猫", "z", "CTRL-R", "UP", "ENTER", "PAGEUP", "PAGEDOWN"]
+    assert injected("猫z,ctrl-r,\x1b[A\r,pageup,PageDown") == expected
+    assert injected("猫z\x12\x1b[A\r\x1b[5~\x1b[6~") == expected
+    let safe: Vec<str> = ["x", "y", "ENTER"]
+    assert injected("PASTE-BEGIN,x,CTRL-D,ENTER,ESC,CTRL-C,PAGEUP,y,PASTE-END,ENTER") == safe
+    assert injected("\x1b[200~x\x04\r\x1b\x03\x1b[5~y\x1b[201~\r") == safe
+}
+
+// Every way of splitting a nested paste into three reads. Include idle ticks
+// at both boundaries except when ESC itself would time out as a cancel.
+test "fragmented paste accepts scalars only and resumes on the outer terminator" {
+    let wire = "\x1b[200~猫\x03\r\x1b[200~\x04\x1b[201~\x12\x1b[Bx\x1b[201~\r"
+    let expected: Vec<str> = ["猫", "x", "ENTER"]
+    for first in 0..wire.len() + 1 {
+        for second in first..wire.len() + 1 {
+            let input = Decoder {}
+            let keys: Vec<str> = []
+            let start: u64 = 0
+            for end in [first, second, wire.len()] {
+                for i in start..end { input.bytes.push_byte(wire.byte(i)) }
+                assert input_step(mut input, wake(1), mut keys) is .Continue
+                if !waiting_escape(input) { assert input_step(mut input, wake(0), mut keys) is .Continue }
+                assert input.bytes.len() < 32
+                start = end
+            }
+            assert input.mode is .Typing && input.bytes.is_empty()
+            assert keys == expected
+        }
+    }
+}
+
+test "invalid and incomplete bytes cannot swallow controls or paste markers" {
+    for b in 128..256 {
+        let input = Decoder {}
+        let keys: Vec<str> = []
+        input.bytes.push_byte(b.to_u8())
+        drain(mut input, .More, mut keys)
+        input.bytes.push_str("\x1b[200~\r")
+        input.bytes.push_byte(b.to_u8())
+        input.bytes.push_str("\x1b[201~")
+        input.bytes.push_byte(b.to_u8())
+        input.bytes.push_str("\x03")
+        drain(mut input, .More, mut keys)
+        assert keys.len() == 1 && keys[0] == "CTRL-C"
+        assert input.bytes.is_empty() && input.mode is .Typing
+    }
+}
+
+test "interrupt and EOF cancel without flushing pending input" {
+    for prefix in ["", "\x1b", "\x1b[2", "\x1b[200~", "\x1b[200~\x1b"] {
+        let input = Decoder {}
+        let keys: Vec<str> = []
+        input.bytes.push_str(prefix)
+        drain(mut input, .More, mut keys)
+        assert input_step(mut input, wake(-1), mut keys) is .Cancel
+        assert input_step(mut input, .Eof, mut keys) is .Cancel
+        assert keys.is_empty()
+        assert input_step(mut input, wake(0), mut keys) is .Continue
+        if prefix == "\x1b" { assert keys.len() == 1 && keys[0] == "ESC" }
+        else { assert keys.is_empty() }
+    }
+}
+
+test "paste text is one ranking batch and the next command sees fresh hits" {
+    let entries: Vec<Entry> = [Entry { name: "ENTER", modified: 1 }]
+    let s = Session { state: picker(""), entries, hits: [], now: 1 }
+    let keys = injected("PASTE-BEGIN,TYPE=ENTER,CTRL-C,ENTER,PASTE-END,ENTER,ESC")
+    let at: u64 = 0
+    assert dispatch(mut s, keys, mut at, 8) is .Continue
+    assert at == 5 && s.state.query == "ENTER" && s.hits.len() == 1
+    let action = dispatch(mut s, keys, mut at, 8)
+    let .Enter(name) = action else { assert false; return }
+    assert name == "ENTER" && at == 6
+}
+
+test "snapshot or explicit replay even with no keys never needs a terminal" {
+    assert input_source(Options {}) is .Live
+    assert input_source(Options { snapshot: true }) is .Replay
+    for snapshot in [false, true] {
+        for spec in ["", "ESC"] {
+            assert input_source(Options { snapshot, keys: .Some(spec.clone()) }) is .Replay
+        }
+    }
+}

@@ -1,0 +1,62 @@
+namespace tryblood
+
+// Parse emitted styling independently. A frame may contain SGR and newlines,
+// but never cursor movement, OSC, or a style leaking into the next line.
+@derive(Copy)
+priv enum PaintState { Text, Escape, Parameters }
+
+priv fn visible_frame(frame: str) -> str {
+    let plain = ""
+    let phase: PaintState = .Text
+    let active = false
+    let digits = ""
+    for c in frame.chars() {
+        match phase {
+            .Text => {
+                if c == 27 { phase = .Escape; continue }
+                assert c == 10 || (c >= 32 && (c < 127 || c >= 160))
+                if c == 10 { assert !active }
+                std.text.push_char(mut plain, c)
+            }
+            .Escape => { assert c == 91; phase = .Parameters; digits = "" }
+            .Parameters => {
+                if c == 109 { active = digits != "0"; phase = .Text }
+                else {
+                    assert (c >= 48 && c <= 57) || c == 59
+                    std.text.push_char(mut digits, c)
+                }
+            }
+        }
+    }
+    assert phase is .Text && !active
+    plain
+}
+
+test "styled and plain layouts fit each breakpoint and never leak terminal state" {
+    let entries: Vec<Entry> = [Entry { name: "2026-01-02-猫tool", modified: 20 }, Entry { name: "t\x1b[2Jool", modified: 10 }]
+    for spec in ["", "TAB", "CTRL-R", "CTRL-D", "CTRL-D,ENTER", "CTRL-D,ENTER,YES"] {
+        let state = picker("to")
+        let hits = rank(entries, state.query, 22)
+        for key in injected(spec) { assert press(mut state, entries, hits, key, 8) is .Continue }
+        for rows in [1u64, 2, 3, 4, 5, 6, 16] {
+            for cols in [1u64, 3, 10, 14, 18, 30, 31, 36, 51, 52, 68, 100, 128] {
+                for color in [false, true] {
+                    let body = render(state, entries, hits, 22, cols, rows, color)
+                    if !color { assert !body.contains("\x1b") }
+                    let plain = visible_frame(body)
+                    assert plain.lines().len() <= rows
+                    for line in plain.lines() { assert std.text.str_width(line) <= cols }
+                }
+            }
+        }
+    }
+}
+
+test "activation and help contain no terminal directives beyond styling" {
+    for shell in [Shell.Zsh, Shell.Bash, Shell.Fish, Shell.Unknown] {
+        for detail in [true, false] {
+            let plain = welcome_text(shell, detail, false)
+            assert visible_frame(welcome_text(shell, detail, true)) == plain
+        }
+    }
+}

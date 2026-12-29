@@ -18,7 +18,7 @@ for sh in bash zsh; do
         try --and-keys ENTER "two words" >/dev/null
         test "$PWD" = "$root/$(date +%F)-two-words"
         test "$(try list two | cat)" = "$(date +%F)-two-words"
-        test "$(try --version)" = "try 0.3.0"
+        test "$(try --version)" = "try 0.4.0"
         try --and-keys CTRL-R,new,ENTER two-words >/dev/null 2>&1
         test "$PWD" = "$root/$(date +%F)-new"
         cd "$HOME"
@@ -44,7 +44,7 @@ if command -v fish >/dev/null; then
         try --and-keys ENTER fish >/dev/null; or exit 1
         test "$PWD" = "$root/"(date +%F)"-fish"; or exit 1
         try list fish | string match -q (date +%F)"-fish"; or exit 1
-        test (try --version) = "try 0.3.0"; or exit 1
+        test (try --version) = "try 0.4.0"; or exit 1
         cd "$HOME"
         try --and-keys CTRL-D,ENTER,YES,ENTER fish 2>/dev/null; or exit 1
         test "$PWD" = "$HOME"; or exit 1
@@ -61,7 +61,7 @@ done
 # cancellation and creation previews must leave a missing root absent.
 newroot="$tmp/channel"
 cli=("$bin" exec --path "$newroot")
-"$bin" --path "$newroot" >out
+SHELL=/bin/zsh "$bin" --path "$newroot" >out
 [[ $(<out) == *'hooked into your shell'* && $(<out) == *'try init zsh'* ]]
 if "$bin" --path "$newroot" new demo >out; then exit 1; fi
 "${cli[@]}" list >out
@@ -159,3 +159,31 @@ for zone in Pacific/Kiritimati America/Los_Angeles; do
     (TZ=$zone try --path "$tmp/$zone" new dated && test "$PWD" = "$tmp/$zone/$(TZ=$zone date +%F)-dated")
 done
 echo 'shell-only Git, worktrees, failure propagation and local dates OK'
+
+# The read-only fast paths must never leak control sequences or shell code.
+SHELL=/bin/fish "$bin" >out
+[[ $(<out) != *$'\033'* && $(<out) == *'command try init fish'* ]]
+NO_COLOR=1 "$bin" --color >out
+[[ $(<out) == *$'\033['* ]]
+fast="$tmp/fast"
+mkdir -p "$fast/2020-01-01-orbit/sub" "$fast/orbital" "$fast/sky-orbit-blue"
+touch -t 200001010000 "$fast/2020-01-01-orbit"
+touch -t 200101010000 "$fast/sky-orbit-blue"
+# shellcheck disable=SC1090
+source <("$bin" init bash "$fast")
+test "$(try list orbit --limit 1)" = 2020-01-01-orbit
+test "$(try path orbit)" = "$fast/2020-01-01-orbit"
+test "$(try list --paths blue sky)" = "$fast/sky-orbit-blue"
+"$bin" exec --path "$fast" --color path orbit --script-fd=3 3>script >out
+test ! -s script
+test "$(cat out)" = "$fast/2020-01-01-orbit"
+if try go unmatched-query 2>err; then exit 1; fi
+test ! -e "$fast/$(date +%F)-unmatched-query"
+try go orbit
+test "$PWD" = "$fast/2020-01-01-orbit"
+cd sub
+try -
+test "$PWD" = "$fast/orbital"
+try --and-keys TAB,ENTER orbit
+test "$PWD" = "$fast/$(date +%F)-orbit"
+echo 'ranked jumps, previous, data isolation, limits and quick creation OK'

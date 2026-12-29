@@ -2,7 +2,14 @@ namespace tryblood
 
 pub enum Action { Continue, Cancel, Enter(str), Create(str), Rename(str, str), Delete(Vec<str>) }
 
-priv enum Dialog { Browse, Rename(str), Confirm(Vec<str>) }
+// Only Review owns deletion authority. Origin determines where Escape goes;
+// the standalone remove command can never fall through to the browser.
+priv enum Origin { Standalone, Selection(Set<str>) }
+priv struct Field { text: str = "", at: u64 = 0 }
+priv enum Mode {
+    Browse, Marking(Set<str>), Renaming(str, Field), Review(Origin, Vec<str>, Field, u64), Finished
+}
+priv enum Focus { Empty, Existing(str), New(str), Invalid(str) }
 
 pub struct Picker {
     pub query: str
@@ -10,18 +17,20 @@ pub struct Picker {
     priv cursor: u64
     priv selected: u64 = 0
     priv offset: u64 = 0
-    priv marked: Set<str> = Set.new()
-    priv dialog: Dialog = .Browse
-    priv draft: str = ""
-    priv caret: u64 = 0
+    priv mode: Mode = .Browse
+    priv notice: str = ""
 }
 
 pub fn picker(query: str) -> Picker {
     Picker { query: query.clone(), cursor: query.len() }
 }
 
+pub fn removal_prompt(name: str) -> Picker {
+    Picker { query: "", cursor: 0, mode: .Review(.Standalone, [name.clone()], Field {}, 0) }
+}
+
 pub fn in_dialog(state: Picker) -> bool {
-    !(state.dialog is .Browse)
+    state.mode is .Renaming(_, _) || state.mode is .Review(_, _, _, _)
 }
 
 priv fn printable(c: u32) -> bool {
@@ -74,21 +83,22 @@ priv fn rename_prefix(name: str, today: str) -> str {
     if has_date_prefix(name) { name[0..11].clone() } else if today.is_empty() { "" } else { "$today-" }
 }
 
-priv fn finish_rename(entries: Vec<Entry>, old: str, draft: str, today: str) -> Action {
-    let name = draft.trim().replace(" ", "-")
-    if name.is_empty() || name.contains("/") || name == "." || name == ".." { return .Continue }
-    if name == rename_prefix(old, today) {
-        if has_date_prefix(old) { return .Continue }
-        name.push(old)
-    }
+// Both the view and Enter consume this same classification. No implied
+// creation on an empty selection, no command behind an invalid preview.
+priv fn focus(state: Picker, entries: Vec<Entry>, hits: Vec<Hit>, index: u64) -> Focus {
+    if index < hits.len() { return .Existing(entries[hits[index].index].name.clone()) }
+    if state.query.trim().is_empty() { return .Empty }
+    let name = normalize(state.query)
+    if !basename_ok(name) { return .Invalid("Use letters, digits, spaces, dots, - or _") }
+    let target = if state.today.is_empty() { name.clone() } else { "${state.today}-$name" }
     for entry in entries {
-        if entry.name == name { return .Continue }
+        if entry.name == target { return .Invalid("Already exists: $target") }
     }
-    .Rename(old.clone(), move name)
+    .New(target)
 }
 
 priv fn list_height(rows: u64) -> u64 {
-    if rows > 7 { rows - 7 } else { 1 }
+    if rows >= 6 { rows - 4 } else if rows >= 4 { rows - 2 } else { std.num.max(rows.saturating_sub(1), 1) }
 }
 
 priv fn first_visible(state: Picker, height: u64) -> u64 {
@@ -97,255 +107,121 @@ priv fn first_visible(state: Picker, height: u64) -> u64 {
     state.offset
 }
 
-pub fn press(mut state: Picker, entries: Vec<Entry>, hits: Vec<Hit>, key: str, rows: u64) -> Action {
-    let cancel = key == "ESC" || key == "CTRL-C"
-    let enter = key == "ENTER" || key == "CTRL-M"
-    if in_dialog(state) {
-        if cancel { state.dialog = .Browse }
-        else if enter {
-            match std.mem.replace(mut state.dialog, .Browse) {
-                .Rename(old) => return finish_rename(entries, old, state.draft, state.today)
-                .Confirm(names) => if state.draft == "YES" { return .Delete(move names) }
-                .Browse => {}
+priv fn resume(mut state: Picker, move mode: Mode) -> Action {
+    state.mode = move mode
+    .Continue
+}
+
+priv fn marks_mode(move names: Set<str>) -> Mode {
+    if names.len() == 0 { .Browse } else { .Marking(move names) }
+}
+
+priv fn visible_marks(entries: Vec<Entry>, hits: Vec<Hit>, marks: Set<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for hit in hits {
+        let name = entries[hit.index].name
+        if marks.contains(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn browse(mut state: Picker, move marks: Set<str>, entries: Vec<Entry>, hits: Vec<Hit>, key: str, rows: u64) -> Action {
+    let i = state.selected
+    let marking = marks.len() > 0
+    let height = list_height(rows)
+    let last = if marking || state.query.trim().is_empty() { hits.len().saturating_sub(1) } else { hits.len() }
+    if key == "ESC" || key == "CTRL-C" {
+        if !marking { return .Cancel }
+        return resume(mut state, .Browse)
+    }
+    if key == "ENTER" || key == "CTRL-M" {
+        if marking {
+            let names = visible_marks(entries, hits, marks)
+            if names.is_empty() {
+                state.notice = "No marks in these results. Clear the search or press Esc."
+                return resume(mut state, .Marking(move marks))
             }
-        } else {
-            state.caret = edit_field(mut state.draft, state.caret, key)
+            return resume(mut state, .Review(.Selection(move marks), move names, Field {}, 0))
         }
-        return .Continue
-    }
-    if cancel {
-        if state.marked.len() == 0 { return .Cancel }
-        state.marked = Set.new()
-        return .Continue
-    }
-    let index = state.selected
-    if enter {
-        if state.marked.len() > 0 {
-            // Snapshot the visible marks. Only names in this prompt can be deleted.
-            let names: Vec<str> = []
-            for hit in hits {
-                let name = entries[hit.index].name
-                if state.marked.contains(name) { names.push(name.clone()) }
-            }
-            if !names.is_empty() {
-                state.dialog = .Confirm(move names)
-                state.draft = ""
-                state.caret = 0
-            }
-            return .Continue
+        match focus(state, entries, hits, i) {
+            .Existing(name) => return .Enter(name.clone())
+            .New(_) => return .Create(state.query.clone())
+            .Empty => return .Cancel
+            .Invalid(msg) => { state.notice = msg.clone(); return resume(mut state, .Browse) }
         }
-        if index < hits.len() { return .Enter(entries[hits[index].index].name.clone()) }
-        if state.query.trim().is_empty() { return .Cancel }
-        return .Create(state.query.clone())
     }
-    if key == "CTRL-R" || key == "CTRL-D" {
-        if index < hits.len() {
-            let name = entries[hits[index].index].name
+    if key == "CTRL-D" || key == "CTRL-R" {
+        if i < hits.len() {
+            let name = entries[hits[i].index].name
             if key == "CTRL-R" {
-                state.dialog = .Rename(name.clone())
-                state.draft = rename_prefix(name, state.today)
-                state.caret = state.draft.len()
-            } else if !state.marked.remove(name) {
-                let _ = state.marked.insert(name.clone())
-            }
+                if !marking {
+                    let prefix = rename_prefix(name, state.today)
+                    return resume(mut state, .Renaming(name.clone(), Field { text: prefix.clone(), at: prefix.len() }))
+                }
+                state.notice = "Clear marks with Esc before renaming."
+            } else if !marks.remove(name) { let _ = marks.insert(name.clone()) }
         }
-        return .Continue
-    }
-    if key == "UP" || key == "CTRL-P" || (key == "CTRL-K" && state.cursor == state.query.len()) {
-        if index > 0 { state.selected -= 1 }
+    } else if key == "UP" || key == "CTRL-P" || (key == "CTRL-K" && state.cursor == state.query.len()) {
+        state.selected = i.saturating_sub(1)
     } else if key == "DOWN" || key == "CTRL-N" || key == "CTRL-J" {
-        if index + 1 < hits.len() || (index < hits.len() && !state.query.is_empty()) { state.selected += 1 }
+        state.selected = std.num.min(i + 1, last)
+    } else if key == "PAGEUP" { state.selected = i.saturating_sub(height) }
+    else if key == "PAGEDOWN" { state.selected = std.num.min(i + height, last) }
+    else if key == "TAB" && !marking && !state.query.trim().is_empty() {
+        state.selected = if i == last { 0 } else { last }
     } else {
         let before = state.query.len()
         state.cursor = edit_field(mut state.query, state.cursor, key)
         if state.query.len() != before { state.selected = 0 }
     }
-    state.offset = first_visible(state, list_height(rows))
-    .Continue
+    state.offset = first_visible(state, height)
+    resume(mut state, marks_mode(move marks))
 }
 
-// All width calculations are made before adding SGR. Never copy terminal
-// controls from a path, even when color is off.
-priv fn display_text(text: str) -> str {
-    let out = ""
-    for c in text.chars() {
-        if printable(c) { std.text.push_char(mut out, c) } else { out.push("�") }
-    }
-    out
-}
-
-priv fn clipped(text: str, width: u64) -> str {
-    if width == 0 { return "" }
-    if std.text.str_width(text) <= width { return text.clone() }
-    let pos: u64 = 0
-    let used: u64 = 0
-    while pos < text.len() {
-        let end = std.text.next_grapheme(text, pos)
-        used += std.text.grapheme_width(text[pos..end])
-        if used >= width { break }
-        pos = end
-    }
-    "${text[0..pos]}…"
-}
-
-priv fn paint(text: str, style: str, color: bool) -> str {
-    if !color || text.is_empty() || style.is_empty() { return text.clone() }
-    "\x1b[${style}m$text\x1b[0m"
-}
-
-priv fn prompt(label: str, text: str, cursor: u64, placeholder: str, cols: u64, color: bool) -> str {
-    let prefix = if label.len() < cols { label.clone() } else { "" }
-    let room = cols - prefix.len()
-    let out = paint(prefix, "1", color)
-    let before = display_text(text[0..cursor])
-    let start = before.len()
-    let used: u64 = 0
-    while start > 0 {
-        let prev = std.text.prev_grapheme(before, start)
-        let width = std.text.grapheme_width(before[prev..start])
-        if used + width >= room { break }
-        used += width
-        start = prev
-    }
-    out.push(before[start..before.len()])
-    let rest = display_text(text[cursor..text.len()])
-    if placeholder.starts_with(text) { rest.push(display_text(placeholder[text.len()..placeholder.len()])) }
-    if rest.is_empty() { rest = " " }
-    let tail = clipped(rest, room - used)
-    if !tail.is_empty() {
-        let next = std.text.next_grapheme(tail, 0)
-        out.push(paint(tail[0..next].clone(), "7", color))
-        out.push(paint(tail[next..tail.len()].clone(), "2", color && cursor == text.len()))
-    }
-    out
-}
-
-priv fn entry_line(entry: Entry, hit: Hit, now: u64, cols: u64, selected: bool, marked: bool, color: bool) -> str {
-    let arrow = if selected { "→ " } else { "  " }
-    let icon = if marked { "🗑️ " } else { "📁 " }
-    let prefix = "$arrow$icon"
-    let width = std.text.str_width(prefix)
-    if width >= cols { return clipped(prefix, cols) }
-    let bg = if marked { "\x1b[48;5;52m" } else if selected { "\x1b[48;5;237m" } else { "" }
-    let base = if color && !bg.is_empty() { "$bg\x1b[38;5;255m" } else { "" }
-    let out = base.clone()
-    if selected && color { out.push("\x1b[1;33m→ \x1b[22;38;5;255m") } else { out.push(arrow) }
-    out.push(icon)
-    let remaining = cols - width
-    let name = clipped(display_text(entry.name), remaining)
-    let dated = has_date_prefix(entry.name) && bg.is_empty()
-    let pos: u64 = 0
-    let original: u64 = 0
-    let style = ""
-    while pos < name.len() {
-        let end = std.text.next_grapheme(name, pos)
-        let next = if hit.positions.contains(original) { "\x1b[38;5;11m" }
-            else if dated && original < 11 { "\x1b[38;5;245m" }
-            else { "" }
-        if color && style != next {
-            if next.is_empty() {
-                out.push("\x1b[0m")
-                out.push(base)
-            } else { out.push(next) }
-            style = next
+// Take the current mode. A terminal action leaves Finished behind; only an
+// explicit transition through resume() may consume another key.
+pub fn press(mut state: Picker, entries: Vec<Entry>, hits: Vec<Hit>, key: str, rows: u64) -> Action {
+    let cancel = key == "ESC" || key == "CTRL-C"
+    let enter = key == "ENTER" || key == "CTRL-M"
+    state.notice = ""
+    match std.mem.replace(mut state.mode, .Finished) {
+        .Finished => .Cancel,
+        .Browse => browse(mut state, Set.new(), entries, hits, key, rows),
+        .Marking(names) => browse(mut state, move names, entries, hits, key, rows),
+        .Renaming(old, field) => {
+            if cancel { return resume(mut state, .Browse) }
+            if enter {
+                let name = field.text.trim().replace(" ", "-")
+                if name == rename_prefix(old, state.today) && !has_date_prefix(old) { name.push(old) }
+                if !basename_ok(name) || name == rename_prefix(old, state.today) { state.notice = "Enter a valid name" }
+                else if name == old { state.notice = "Name unchanged" }
+                else {
+                    for entry in entries { if entry.name == name { state.notice = "Name already in use"; break } }
+                    if state.notice.is_empty() { return .Rename(move old, move name) }
+                }
+            } else { field.at = edit_field(mut field.text, field.at, key) }
+            resume(mut state, .Renaming(move old, move field))
         }
-        out.push(name[pos..end])
-        if original < entry.name.len() { original = std.text.next_grapheme(entry.name, original) }
-        pos = end
-    }
-    if !style.is_empty() {
-        out.push("\x1b[0m")
-        out.push(base)
-    }
-    let gap = remaining.saturating_sub(std.text.str_width(name))
-    let meta = "${age(entry.modified, now)}, ${std.text.fmt_f64_fixed(hit.score, 1)}"
-    if gap > meta.len() {
-        out.push(std.text.repeat(" ", gap - meta.len()))
-        out.push(paint(meta, "38;5;245", color && bg.is_empty()))
-    } else if !base.is_empty() {
-        out.push(std.text.repeat(" ", gap))
-    }
-    if color { out.push("\x1b[0m") }
-    out
-}
-
-priv fn render_dialog(state: Picker, sep: str, cols: u64, rows: u64, color: bool) -> str {
-    let lines: Vec<str> = []
-    let input = ""
-    match state.dialog {
-        .Rename(old) => {
-            lines.push(paint(clipped("📝 Rename Directory", cols), "1", color))
-            lines.push(sep.clone())
-            lines.push(clipped("Current: ${display_text(old)}", cols))
-            input = prompt("New name: ", state.draft, state.caret, old, cols, color)
+        .Review(origin, names, field, previous) => {
+            let page = previous
+            if enter && field.text == "YES" { return .Delete(move names) }
+            if cancel || enter {
+                if enter { state.notice = "Not deleted. Confirmation must be YES." }
+                return match origin {
+                    .Standalone => .Cancel,
+                    .Selection(marks) => resume(mut state, .Marking(move marks)),
+                }
+            }
+            let slots = std.num.max(rows.saturating_sub(3), 1)
+            let last = names.len().saturating_sub(slots)
+            match key {
+                "PAGEUP" => page = page.saturating_sub(slots)
+                "PAGEDOWN" => page = std.num.min(page + slots, last)
+                "UP" => page = page.saturating_sub(1)
+                "DOWN" => page = std.num.min(page + 1, last)
+                _ => field.at = edit_field(mut field.text, field.at, key)
+            }
+            resume(mut state, .Review(move origin, move names, move field, std.num.min(page, last)))
         }
-        .Confirm(names) => {
-            let noun = if names.len() == 1 { "directory" } else { "directories" }
-            lines.push(paint(clipped("🗑️  Delete ${names.len()} $noun?", cols), "1", color))
-            lines.push(sep.clone())
-            let limit = if rows > 6 { std.num.min(rows - 6, 10) } else { 0 }
-            let shown = std.num.min(limit, names.len())
-            for i in 0..shown { lines.push(clipped("  - ${display_text(names[i])}", cols)) }
-            if shown < names.len() { lines.push(clipped("  ...and ${names.len() - shown} more", cols)) }
-            input = prompt("Type YES to confirm: ", state.draft, state.caret, "YES", cols, color)
-        }
-        .Browse => return ""
     }
-    if rows == 1 { return input }
-    if rows < lines.len() + 1 { return "${lines[0]}\n$input" }
-    lines.push(move input)
-    if rows >= lines.len() + 2 { lines.push(sep.clone()) }
-    if rows > lines.len() { lines.push(paint(clipped("Enter: Confirm  Esc: Cancel", cols), "38;5;245", color)) }
-    std.text.join(lines, "\n")
-}
-
-pub fn render(state: Picker, entries: Vec<Entry>, hits: Vec<Hit>, now: u64, cols: u64, rows: u64, color: bool) -> str {
-    if rows == 0 || cols == 0 { return "" }
-    let sep = paint(std.text.repeat("─", cols), "38;5;245", color)
-    if in_dialog(state) { return render_dialog(state, sep, cols, rows, color) }
-    let lines: Vec<str> = []
-    let full = rows >= 7
-    if full {
-        lines.push(paint(clipped("🏠 Try Directory Selection", cols), "38;5;214;1", color))
-        lines.push(sep.clone())
-    }
-    lines.push(prompt("Search: ", state.query, state.cursor, "", cols, color))
-    if rows == 1 { return lines[0].clone() }
-    if full { lines.push(sep.clone()) }
-    let height = list_height(rows)
-    let first = first_visible(state, height)
-    for i in first..first + height {
-        let selected = i == state.selected
-        if i < hits.len() {
-            let hit = hits[i]
-            let entry = entries[hit.index]
-            lines.push(entry_line(entry, hit, now, cols, selected, state.marked.contains(entry.name), color))
-        } else if i == hits.len() && !state.query.is_empty() {
-            if i + 1 < first + height { lines.push("") }
-            let arrow = if selected { "→ " } else { "  " }
-            let date = if state.today.is_empty() { "" } else { "${state.today}-" }
-            let preview = normalize(state.query)
-            let label = if preview.is_empty() { "Invalid name: use letters, numbers, . - _ or spaces" }
-                else { "📂 Create new: $date$preview" }
-            let create = clipped("$arrow$label", cols)
-            lines.push(paint(create, "48;5;237;38;5;255", color && selected))
-            break
-        } else { break }
-    }
-    if full { lines.push(sep.clone()) }
-    if rows > lines.len() {
-        let help = if state.marked.len() > 0 {
-            "DELETE MODE | ${state.marked.len()} marked | Ctrl-D: Toggle  Enter: Confirm  Esc: Cancel"
-        } else {
-            "↑/↓: Navigate  Enter: Select  ^R: Rename  ^D: Delete  Esc: Cancel"
-        }
-        lines.push(paint(clipped(help, cols), "38;5;245", color))
-    }
-    std.text.join(lines, "\n")
-}
-
-pub fn removal_prompt(name: str) -> Picker {
-    let state = picker("")
-    state.dialog = .Confirm([name.clone()])
-    state
 }

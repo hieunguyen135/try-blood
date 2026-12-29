@@ -1,0 +1,90 @@
+namespace tryblood
+
+// The unhooked entry point is a static page: no raw mode, input or writes
+// to a workspace. Only style a terminal, unless explicitly requested.
+@derive(Copy)
+priv enum Shell { Zsh, Bash, Fish, Unknown }
+
+priv fn detect_shell(path: str) -> Shell {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1]
+    match name { "zsh" => .Zsh, "bash" => .Bash, "fish" => .Fish, _ => .Unknown }
+}
+
+priv fn hook_line(shell: Shell) -> str {
+    match shell {
+        .Zsh => "source <(command try init zsh)",
+        .Bash => "source <(command try init bash)",
+        .Fish => "command try init fish | source",
+        .Unknown => "",
+    }
+}
+
+priv fn usage_row(left: str, right: str, color: bool) -> str {
+    let gap = std.text.repeat(" ", 28 - std.num.min(27, left.len()))
+    "  ${paint(left, MINT, color)}$gap$right\n"
+}
+
+priv fn welcome_text(shell: Shell, detailed: bool, color: bool) -> str {
+    let out = "\n"
+    // Three rows of half-blocks: a tabbed folder and a prompt chevron.
+    out.push("  ${paint("▄███▄", AMBER, color)}\n")
+    out.push("  ${paint("█▀▀▀▀▀▀█", AMBER, color)}   ${paint("try", "1", color)}  ${paint("v$VERSION", MUTE, color)}\n")
+    out.push("  ${paint("█", AMBER, color)} ${paint("›_", MINT, color)}   ${paint("█", AMBER, color)}   Workspaces for quick experiments.\n")
+    out.push("  ${paint("▀▀▀▀▀▀▀▀", AMBER, color)}\n")
+    if detailed {
+        out.push("\n  ${paint("Workspaces", AMBER, color)}\n")
+        out.push(usage_row("try [query]", "Find or create a workspace", color))
+        out.push(usage_row("try -", "Return to the most recent other workspace", color))
+        out.push(usage_row("try go <query>", "Open the best match without the picker", color))
+        out.push(usage_row("try path [query]", "Print the best matching path", color))
+        out.push(usage_row("try list [query]", "Rank names; add --paths or --limit N", color))
+        out.push(usage_row("try new <name>", "Create a dated workspace", color))
+        out.push(usage_row("try rename <old> <new>", "Rename an exact name or unique suffix", color))
+        out.push(usage_row("try remove <name>", "Review deletion and confirm with YES", color))
+        out.push("\n  ${paint("Git", AMBER, color)}\n")
+        out.push(usage_row("try clone <url> [name]", "Clone a repository; try <url> also works", color))
+        out.push(usage_row("try . <name>", "Add a worktree here or create a workspace", color))
+        out.push(usage_row("try worktree [repo] <name>", "Add a worktree in a dated directory", color))
+        out.push("\n  ${paint("Shell", AMBER, color)}\n")
+        out.push(usage_row("try init [shell] [path]", "Print the activation function", color))
+        out.push(usage_row("try exec [command]", "Preview a script without running it", color))
+        out.push(usage_row("try cd [query]", "Search for a reserved command name", color))
+        out.push("\n  --path DIR   --color   --no-colors   -h, --help   -v, --version\n")
+    } else {
+        out.push("\n  try needs to be hooked into your shell to change directories.\n")
+    }
+    let config = match shell {
+        .Zsh => "~/.zshrc", .Bash => "~/.bashrc", .Fish => "~/.config/fish/config.fish", .Unknown => "your shell config",
+    }
+    let heading = if detailed || shell is .Unknown { "Activate your shell" } else { "Run this once in your terminal" }
+    out.push("\n  ${paint(heading, "1", color)}\n")
+    if detailed || shell is .Unknown {
+        for kind in [Shell.Zsh, Shell.Bash, Shell.Fish] {
+            let tag = match kind { .Zsh => "zsh ", .Bash => "bash", .Fish => "fish", _ => "" }
+            out.push("  ${paint(tag, MUTE, color)}   ${paint(hook_line(kind), MINT, color)}\n")
+        }
+    } else { out.push("  ${paint(hook_line(shell), MINT, color)}\n") }
+    if !detailed {
+        out.push("\n  Add the line to ${paint(config, "1", color)} to keep it active.\n")
+        out.push("\n  ${paint("try", AMBER, color)}  search   ${paint("try new demo", AMBER, color)}  create   ${paint("try --help", AMBER, color)}  all commands\n")
+    }
+    out.push("\n")
+    out
+}
+
+pub fn welcome(opts: Options, shell: str, detailed: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(welcome_text(detect_shell(shell), detailed, opts.color is .Always))?
+}
+
+test "activation page only interpolates known shell types, never environment text" {
+    for name in ["/bin/zsh", "/bin/bash", "fish", "bad\x1b[2Jzsh"] {
+        let shell = detect_shell(name)
+        for detail in [false, true] {
+            let plain = welcome_text(shell, detail, false)
+            assert !plain.contains("\x1b") && !plain.contains("bad")
+            assert plain.contains("command try init")
+            assert welcome_text(shell, detail, true).contains("\x1b[")
+        }
+    }
+}
