@@ -23,7 +23,7 @@ def exercise(binary, path, event):
             os.execlp('bash', 'bash', '-c',
                       'source <("$1" init bash "$2"); try && printf "cwd=%s\\n" "$PWD"',
                       'hook-test', binary, path)
-        args = [binary, '--path', path]
+        args = [binary, 'exec', '--path', path]
         try:
             os.execv(binary, args)
         except OSError as exc:
@@ -81,6 +81,7 @@ def exercise(binary, path, event):
         if event == 'select':
             assert b"cwd=" + os.fsencode(path) + b"/older" in seen, seen[-250:]
         elif event == 'direct':
+            assert b'# if you can read this' in seen and b'command touch' in seen
             assert os.fsencode(path) + b'/older' in seen, seen[-250:]
         else:
             assert b'Cancelled.' in seen
@@ -110,7 +111,7 @@ with tempfile.TemporaryDirectory() as root:
         os.close(master)
         os.login_tty(slave)
         os.environ.pop('NO_COLOR', None)
-        os.execlp('bash', 'bash', '-c', '"$1" --path "$2" --and-exit',
+        os.execlp('bash', 'bash', '-c', '"$1" exec --path "$2" --and-exit',
                   'snapshot', sys.argv[1], root)
     try:
         seen = bytearray()

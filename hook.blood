@@ -7,57 +7,64 @@ pub fn shell_quote(value: str) -> str {
     "'$literal'"
 }
 
-// FD 3 is a one-record protocol, not a script. The outer redirection saves
-// stdout before command substitution replaces it; Fish can pipe FD 3 directly.
+// Only script bytes go to FD 3. Never evaluate list output, help, or errors.
 pub fn init_script(exe: str, root: str, fish: bool) -> str {
     if !operand(exe) || !operand(root) { return "" }
-    let command = "command ${shell_quote(exe)} --cd-fd=3 --path ${shell_quote(root)}"
+    let binary = "command ${shell_quote(exe)}"
+    let path = "--path ${shell_quote(root)}"
+    let command = "$binary exec --script-fd=3 $path"
     if fish {
         return """
             function try
-              set -l dir
-              $command $$argv 3>| read --line dir
+              switch "$$argv[1]"
+                case exec init
+                  $binary $path $$argv
+                  return $$status
+              end
+              set -l script
+              $command $$argv 3>| read -z script
               set -l rc $$pipestatus[1]
               test "$$rc" -eq 0; or return $$rc
-              test -z "$$dir"; or cd -- "$$dir"
+              test -z "$$script"; or eval "$$script"
             end
             """
     }
     """
         try() {
-          local dir
-          { dir=$$($command "$$@" 3>&1 1>&4 4>&-) || return $$?; } 4>&1
-          test -z "$$dir" || builtin cd -- "$$dir"
+          case "$${1-}" in
+            exec|init) $binary $path "$$@"; return $$? ;;
+          esac
+          local script
+          { script=$$($command "$$@" 3>&1 1>&4 4>&-) || return $$?; } 4>&1
+          test -z "$$script" || eval "$$script"
         }
         """
 }
 
-// Check the caller's descriptor before changing anything. Don't leak the
-// pipe to Git, its hooks or credential helpers.
 pub fn prepare_fd(fd: i32) -> bool needs { std.os.Libc } {
     let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) ?? -1
     if flags < 0 || flags % 4 == std.os.O_RDONLY { return false }
     (std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? -1) == 0
 }
 
-pub fn navigate(path: str, fd: i32) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn emit(script: str, fd: i32) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if fd < 0 {
-        std.sys.Stdio.write_out("$path\n")?
+        std.sys.Stdio.write_out(script)?
     } else {
         let pipe = std.os.from_raw(fd)
         defer std.sys.Fs.close_quiet(move pipe)
-        std.sys.Fs.write_all(pipe, "$path\n")?
+        std.sys.Fs.write_all(pipe, script)?
     }
 }
 
-test "hooks never evaluate data or depend on legacy scripts" {
+test "hooks evaluate only the separate script channel" {
     for fish in [false, true] {
         let hook = init_script("/bin/my try", "/tries", fish)
-        assert hook.contains("'/bin/my try' --cd-fd=3 --path '/tries'")
-        assert !hook.contains("eval") && !hook.contains(" exec ")
+        assert hook.contains("'/bin/my try' exec --script-fd=3 --path '/tries'")
+        assert hook.contains("eval") && hook.contains(" exec ")
     }
-    assert options(["--cd-fd=3"]).cd_fd == 3
-    assert options(["--cd-fd", "9"]).cd_fd == 9
-    assert !options(["--cd-fd=1"]).error.is_empty()
-    assert !options(["--cd-fd=3", "--cd-fd=4"]).error.is_empty()
+    assert options(["--script-fd=3"]).script_fd == 3
+    assert options(["--script-fd", "9"]).script_fd == 9
+    assert !options(["--script-fd=1"]).error.is_empty()
+    assert !options(["--script-fd=3", "--script-fd=4"]).error.is_empty()
 }

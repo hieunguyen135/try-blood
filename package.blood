@@ -1,6 +1,6 @@
 Package {
     name: "tryblood"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "tryblood.main"
     ffi: .Some { value: Ffi { symbols: ["getcwd", "fcntl"] } }
 }

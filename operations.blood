@@ -68,13 +68,11 @@ priv fn in_repo(dir: str) -> bool needs { Files } {
 }
 
 // These requests contain child names, never shell fragments. Both the
-// picker and noninteractive commands go through the same executor.
+// picker and noninteractive commands go through the same script generator.
 pub enum Request {
     Visit(str), Create(str), Clone(str, str), Worktree(str, str),
     Rename(str, str), Remove(Vec<str>), Cancel, Invalid(str)
 }
-
-pub enum Outcome { Done, Navigate(str), Cancelled, Failed(str) }
 
 pub fn from_picker(action: Action) -> Request {
     match action {
@@ -110,86 +108,6 @@ pub fn resolve(entries: Vec<Entry>, query: str) -> str {
         }
     }
     if count == 1 { found } else { "" }
-}
-
-priv fn git(args: Vec<str>, destination: str) -> Outcome needs { System } fails { std.sys.IoError } {
-    if System.spawn(args)? { return .Navigate(destination.clone()) }
-    .Failed("Git command failed")
-}
-
-priv fn remove_marked(root: str, names: Vec<str>) -> Outcome
-    needs { Files, std.sys.FsSys } fails { std.sys.IoError } {
-    let cwd = std.sys.cwd()?
-    let leave = false
-    let links: Set<str> = Set.new()
-    // Validate the whole selection first. Unlink a directory symlink itself,
-    // never descend into its target.
-    for name in names {
-        if !basename_ok(name) { return .Failed("Invalid workspace name") }
-        let path = std.path.join(root, name)
-        let (kind, _) = Files.metadata(path, false)?
-        if kind is .Symlink {
-            let _ = links.insert(name.clone())
-        } else if !(kind is .Dir) { return .Failed("Not a directory: $path") }
-        if cwd == path || cwd.starts_with("$path/") { leave = true }
-    }
-    for name in names {
-        let path = std.path.join(root, name)
-        if links.contains(name) { Files.unlink(path)? }
-        else { Files.remove_tree(path)? }
-    }
-    if leave { .Navigate(root.clone()) } else { .Done }
-}
-
-pub fn Workspace.perform(ws: Workspace, request: Request) -> Outcome
-    needs { Files, std.sys.FsSys, System } fails { std.sys.IoError } {
-    let root = ws.root
-    let date = ws.date
-    if !root.starts_with("/") || !operand(root) || !basename_ok(date) { return .Failed("Invalid workspace root or date") }
-    match request {
-        .Visit(name) => {
-            if !basename_ok(name) { return .Failed("Invalid workspace name") }
-            let path = std.path.join(root, name)
-            let (kind, _) = Files.metadata(path, true)?
-            if !(kind is .Dir) { return .Failed("Not a directory: $path") }
-            Files.touch(path)?
-            .Navigate(path)
-        }
-        .Create(name) => {
-            if !basename_ok(name) { return .Failed("Invalid workspace name") }
-            let path = std.path.join(root, "$date-$name")
-            Files.make_child(path)?
-            .Navigate(path)
-        }
-        .Clone(url, custom) => {
-            let inferred = clone_name(url)
-            if !operand(url) || url.starts_with("-") || inferred.is_empty() { return .Failed("Invalid repository") }
-            let name = if custom.is_empty() { inferred } else { custom.clone() }
-            if !basename_ok(name) { return .Failed("Invalid clone name") }
-            let path = std.path.join(root, "$date-$name")
-            git(["git", "clone", "--", url.clone(), path.clone()], path)?
-        }
-        .Worktree(repo, name) => {
-            if !basename_ok(name) { return .Failed("Invalid worktree name") }
-            let path = std.path.join(root, "$date-$name")
-            let args: Vec<str> = ["git"]
-            if !repo.is_empty() { args.push("-C"); args.push(repo.clone()) }
-            args.push("worktree")
-            args.push("add")
-            args.push(path.clone())
-            git(args, path)?
-        }
-        .Rename(old, name) => {
-            if !basename_ok(old) || !basename_ok(name) { return .Failed("Invalid workspace name") }
-            let path = std.path.join(root, name)
-            if Files.exists(path)? { return .Failed("Already exists: $path") }
-            Files.rename_child(std.path.join(root, old), path)?
-            .Navigate(path)
-        }
-        .Remove(names) => remove_marked(root, names)?,
-        .Cancel => .Cancelled,
-        .Invalid(message) => .Failed(message.clone()),
-    }
 }
 
 test "destructive commands reject ambiguous and fuzzy matches" {

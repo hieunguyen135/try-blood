@@ -1,264 +1,125 @@
 namespace tryblood
 
-// Never start a process. Record argument boundaries in the same fresh MemFs.
-priv layer System.WorkspaceFixture: System needs { std.sys.Fs } {
-    fn self_path() -> str { "/bin/try" }
-    fn spawn(args: Vec<str>) -> bool fails { std.sys.IoError } {
-        std.sys.write_text("/argv", std.text.join(args, "\n"))?
-        !std.sys.Fs.exists("/git-fails")?
-    }
-}
-
-priv bundle WorkspaceFixture = { std.sys.MemFs, Files.Native, System.WorkspaceFixture, std.sys.FsSys }
-
+// Only fixture setup has write access. The workspace service itself exposes
+// no mutations, even when backed by the real filesystem.
+priv bundle WorkspaceFixture = { std.sys.MemFs, Files.Native, std.sys.FsSys }
 priv fn workspace_fixture() -> Workspace {
     Workspace { root: "/tries", date: "2026-01-02" }
 }
 
-priv fn navigates(outcome: Outcome, path: str) -> bool {
-    if outcome is .Navigate(actual) { return actual == path }
-    false
-}
-
-test "workspace creates a dated child once and updates its timestamp on visit" {
+test "scanning a missing root does not create it" {
     provide { WorkspaceFixture } {
-        let ws = workspace_fixture()
-        Files.make_root(ws.root)?
-        let path = "/tries/2026-01-02-alpha"
-        assert navigates(ws.perform(.Create("alpha"))?, path)
-        std.sys.Fs.write("$path/item", b"data")?
-        let conflict = try ws.perform(.Create("alpha"))
-        assert conflict is .Err(std.sys.IoError { kind: .Exists, .. })
-        assert std.sys.Fs.read_text("$path/item")? == "data"
-        let stamp = std.time.Timestamp { ns: 42_000_000_000 }
-        std.sys.Fs.set_times(path, .Omit, .At(stamp))?
-        assert navigates(ws.perform(.Visit("2026-01-02-alpha"))?, path)
-        assert std.sys.Fs.lstat(path)?.modified.ns != stamp.ns
+        assert scan("/tries")?.is_empty()
+        assert !Files.exists("/tries")?
     }
 }
 
-test "workspace creation cannot replace files or follow dangling links" {
+test "create and clone scripts leave the entire root absent" {
     provide { WorkspaceFixture } {
         let ws = workspace_fixture()
-        Files.make_root(ws.root)?
-        std.sys.Fs.write("/tries/2026-01-02-file", b"existing")?
-        std.sys.Fs.symlink("/outside", "/tries/2026-01-02-link")?
-        for name in ["file", "link"] {
-            let conflict = try ws.perform(.Create(name.clone()))
-            assert conflict is .Err(std.sys.IoError { kind: .Exists, .. })
-        }
-        assert std.sys.Fs.read_text("/tries/2026-01-02-file")? == "existing"
-        assert std.sys.Fs.read_link("/tries/2026-01-02-link")? == "/outside"
-        assert !Files.exists("/outside")?
+        assert ws.script(.Create("demo"))?.contains("mkdir -m 700 '/tries/2026-01-02-demo'")
+        assert ws.script(.Clone("git@host:user/repo", ""))?.contains("git clone 'git@host:user/repo' '/tries/2026-01-02-user-repo'")
+        assert !Files.exists(ws.root)?
     }
 }
 
-test "workspace rename moves content without overwriting an existing entry" {
+test "visit plans a touch but leaves timestamps unchanged" {
     provide { WorkspaceFixture } {
         let ws = workspace_fixture()
-        Files.make_root("/tries/from/deep")?
-        std.sys.Fs.write("/tries/from/deep/token", b"source")?
-        Files.make_root("/tries/empty")?
-        std.sys.Fs.write("/tries/file", b"destination")?
-        std.sys.Fs.symlink("/absent", "/tries/dangling")?
-        for name in ["empty", "file", "dangling", "from"] {
-            assert ws.perform(.Rename("from", name.clone()))? is .Failed(_)
-        }
-        assert Files.children("/tries/empty")?.is_empty()
-        assert std.sys.Fs.read_text("/tries/file")? == "destination"
-        assert std.sys.Fs.read_link("/tries/dangling")? == "/absent"
-        assert navigates(ws.perform(.Rename("from", "to"))?, "/tries/to")
-        assert !Files.exists("/tries/from")?
-        assert std.sys.Fs.read_text("/tries/to/deep/token")? == "source"
+        std.sys.Fs.make_dir_all("/tries/work")?
+        std.sys.Fs.set_times("/tries/work", .Omit, .At(std.time.Timestamp { ns: 42_000_000_000 }))?
+        assert ws.script(.Visit("work"))?.contains("touch '/tries/work'")
+        assert scan(ws.root)?[0].modified == 42
     }
 }
 
-test "workspace scan and rename preserve a directory link rather than moving its target" {
+test "rename guards both links and existing directories without moving anything" {
     provide { WorkspaceFixture } {
         let ws = workspace_fixture()
-        Files.make_root(ws.root)?
-        Files.make_root("/target")?
-        std.sys.Fs.write("/target/item", b"safe")?
-        std.sys.Fs.symlink("/target", "/tries/2026-01-02-link")?
-        std.sys.Fs.symlink("/target/item", "/tries/file-link")?
-        std.sys.Fs.symlink("/missing", "/tries/dangling")?
-        let entries = scan(ws.root)?
-        assert entries.len() == 1
-        let old = resolve(entries, "link")
-        assert navigates(ws.perform(.Rename(old, "new"))?, "/tries/new")
-        assert !Files.exists("/tries/2026-01-02-link")?
-        assert std.sys.Fs.read_link("/tries/new")? == "/target"
-        assert std.sys.Fs.read_text("/target/item")? == "safe"
+        std.sys.Fs.make_dir_all("/tries/a")?
+        std.sys.Fs.symlink("/missing", "/tries/b")?
+        let script = ws.script(.Rename("a", "b"))?
+        assert script.contains("test ! -e '/tries/b' && test ! -L '/tries/b'")
+        assert Files.exists("/tries/a")?
+        assert std.sys.Fs.lstat("/tries/b")?.kind is .Symlink
     }
 }
 
-test "workspace missing children propagate errors rather than navigating" {
+test "confirmed delete still leaves directories links and contents intact" {
     provide { WorkspaceFixture } {
-        let ws = workspace_fixture()
-        Files.make_root(ws.root)?
-        let visit = try ws.perform(.Visit("missing"))
-        assert visit is .Err(std.sys.IoError { kind: .NotFound, .. })
-        let rename = try ws.perform(.Rename("missing", "new"))
-        assert rename is .Err(std.sys.IoError { kind: .NotFound, .. })
-        assert Files.children(ws.root)?.is_empty()
+        std.sys.Fs.make_dir_all("/tries/a")?
+        std.sys.Fs.write("/tries/a/keep", b"safe")?
+        std.sys.Fs.symlink("/tries/a", "/tries/b")?
+        let script = workspace_fixture().script(.Remove(["a", "b"]))?
+        assert script.contains("rm -rf 'a'") && script.contains("rm -rf 'b'")
+        assert std.sys.Fs.read_text("/tries/b/keep")? == "safe"
     }
 }
 
-test "workspace removes selected trees only" {
-    provide { WorkspaceFixture } {
-        let ws = workspace_fixture()
-        Files.make_root("/tries/a/nested")?
-        std.sys.Fs.write("/tries/a/nested/item", b"data")?
-        Files.make_root("/tries/b")?
-        Files.make_root("/tries/ab")?
-        assert ws.perform(.Remove(["a", "b"]))? is .Done
-        assert !Files.exists("/tries/a")?
-        assert !Files.exists("/tries/b")?
-        assert Files.exists("/tries/ab")?
-    }
+test "delete checks all targets before the first removal" {
+    let script = delete_script("/tries", "/caller", ["first", "last"])
+    assert (script.find("test -d 'last'") ?? script.len()) < (script.find("rm -rf 'first'") ?? 0)
+    assert delete_script("/tries", "/caller", []).is_empty()
 }
 
-test "workspace preflights all removals before deleting the first" {
-    provide { WorkspaceFixture } {
-        let ws = workspace_fixture()
-        Files.make_root("/tries/keep")?
-        std.sys.Fs.write("/tries/keep/item", b"data")?
-        std.sys.Fs.write("/tries/file", b"plain")?
-        assert ws.perform(.Remove(["keep", "file"]))? is .Failed(_)
-        assert ws.perform(.Remove(["keep", ".."]))? is .Failed(_)
-        let missing = try ws.perform(.Remove(["keep", "absent"]))
-        assert missing is .Err(std.sys.IoError { kind: .NotFound, .. })
-        assert std.sys.Fs.read_text("/tries/keep/item")? == "data"
-        assert std.sys.Fs.read_text("/tries/file")? == "plain"
-    }
+test "only a failed cwd restoration falls back to the root" {
+    let script = delete_script("/tries", "/physical/a/sub", ["a"])
+    assert script.ends_with("{ cd '/physical/a/sub' 2>/dev/null || cd '/tries'; }\n")
 }
 
-test "workspace follows directory links on visit but never on removal" {
+test "invalid child names invalidate the whole script" {
     provide { WorkspaceFixture } {
         let ws = workspace_fixture()
-        Files.make_root("/outside")?
-        std.sys.Fs.write("/outside/item", b"safe")?
-        Files.make_root("/tries/tree")?
-        std.sys.Fs.symlink("/outside", "/tries/link")?
-        std.sys.Fs.symlink("/outside", "/tries/tree/link")?
-        std.sys.Fs.symlink("/gone", "/tries/dangling")?
-        assert navigates(ws.perform(.Visit("link"))?, "/tries/link")
-        assert ws.perform(.Remove(["link", "tree", "dangling"]))? is .Done
-        assert Files.children(ws.root)?.is_empty()
-        assert std.sys.Fs.read_text("/outside/item")? == "safe"
-    }
-}
-
-test "workspace navigates out when deleting the current directory or an ancestor" {
-    // FsSys is an extern service. Mirror the cwd string in memory only; the
-    // host provides getcwd, never the Fs used for creation and removal.
-    provide { std.sys.MemFs, Files.Native, System.WorkspaceFixture, std.sys.FsSys } {
-        let cwd = std.sys.cwd()?
-        let parent = std.path.parent(cwd)?
-        for path in [cwd.clone(), parent.clone()] {
-            if path == "/" { continue }
-            let root = std.path.parent(path)?
-            let ws = Workspace { root: root.clone(), date: "2026-01-02" }
-            Files.make_root(cwd)?
-            assert navigates(ws.perform(.Remove([std.path.file_name(path)?]))?, root)
-            assert !Files.exists(cwd)?
-            assert Files.exists(root)?
-        }
-    }
-}
-
-test "workspace refuses invalid child names and non-directory visits" {
-    provide { WorkspaceFixture } {
-        let ws = workspace_fixture()
-        Files.make_root("/tries/keep")?
-        std.sys.Fs.write("/tries/file", b"plain")?
-        assert ws.perform(.Visit("file"))? is .Failed(_)
         for bad in ["", ".", "..", "../escape", "/absolute", "a/b", "..\\escape", "C:escape", "line\nbreak", "nul\x00", "del\x7f"] {
-            assert ws.perform(.Visit(bad.clone()))? is .Failed(_)
-            assert ws.perform(.Create(bad.clone()))? is .Failed(_)
-            assert ws.perform(.Rename("keep", bad.clone()))? is .Failed(_)
-            assert ws.perform(.Rename(bad.clone(), "new"))? is .Failed(_)
-            assert ws.perform(.Remove([bad.clone()]))? is .Failed(_)
-            if !bad.is_empty() { assert ws.perform(.Clone("git@example.org:a/b.git", bad.clone()))? is .Failed(_) }
-            assert ws.perform(.Worktree("", bad.clone()))? is .Failed(_)
+            assert ws.script(.Visit(bad.clone()))?.is_empty()
+            assert ws.script(.Create(bad.clone()))?.is_empty()
+            assert ws.script(.Remove(["a", bad.clone()]))?.is_empty()
+            assert ws.script(.Rename("a", bad.clone()))?.is_empty()
         }
-        assert Files.exists("/tries/keep")?
-        assert Files.children(ws.root)?.len() == 2
-        assert !Files.exists("/argv")?
     }
 }
 
-test "workspace invalid roots and dates cannot trigger git or filesystem changes" {
+test "invalid roots and dates cannot generate commands" {
     provide { WorkspaceFixture } {
-        let ws = workspace_fixture()
-        Files.make_root("/tries/keep")?
-        for invalid in [Workspace { root: "relative", date: ws.date.clone() },
-                        Workspace { root: "/tries\nother", date: ws.date.clone() },
-                        Workspace { root: ws.root.clone(), date: "../escape" }] {
-            assert invalid.perform(.Clone("org/repo.git", ""))? is .Failed(_)
-            assert invalid.perform(.Remove(["keep"]))? is .Failed(_)
-        }
-        assert ws.perform(.Cancel)? is .Cancelled
-        assert !Files.exists("/argv")?
-        assert Files.exists("/tries/keep")?
+        assert Workspace { root: "relative", date: "today" }.script(.Create("demo"))?.is_empty()
+        assert Workspace { root: "/tries", date: ".." }.script(.Remove(["a"]))?.is_empty()
     }
 }
 
-test "workspace clone preserves argument boundaries and reports git failure" {
+test "cancellation and invalid requests never produce shell code" {
     provide { WorkspaceFixture } {
-        let ws = workspace_fixture()
-        Files.make_root(ws.root)?
-        assert ws.perform(.Clone("-u/path.git", ""))? is .Failed(_)
-        assert ws.perform(.Clone("not-a-repo", ""))? is .Failed(_)
-        assert !Files.exists("/argv")?
-        let url = "git@example.org:owner/project.git"
-        let dest = "/tries/2026-01-02-owner-project"
-        assert navigates(ws.perform(.Clone(url.clone(), ""))?, dest)
-        assert std.sys.Fs.read_text("/argv")? == "git\nclone\n--\n$url\n$dest"
-        std.sys.Fs.write("/git-fails", b"1")?
-        assert ws.perform(.Clone(url.clone(), "two words"))? is .Failed(_)
-        assert std.sys.Fs.read_text("/argv")? == "git\nclone\n--\n$url\n/tries/2026-01-02-two words"
+        assert workspace_fixture().script(.Cancel)?.is_empty()
+        assert workspace_fixture().script(.Invalid("touch bad"))?.is_empty()
     }
 }
 
-test "workspace worktree detects an ancestor repository and advances past conflicts" {
+test "worktree detects an ancestor repository and advances past conflicts" {
     provide { WorkspaceFixture } {
         let ws = workspace_fixture()
-        Files.make_root("/repo dir/sub")?
+        std.sys.Fs.make_dir_all("/repo dir/sub")?
         std.sys.Fs.write("/repo dir/.git", b"gitdir: elsewhere")?
-        Files.make_root("/tries/2026-01-02-topic")?
+        std.sys.Fs.make_dir_all("/tries/2026-01-02-topic")?
         std.sys.Fs.write("/tries/2026-01-02-topic-2", b"occupied")?
         let request = ws.worktree("/repo dir/sub", "topic")?
-        let dest = "/tries/2026-01-02-topic-3"
-        assert navigates(ws.perform(request)?, dest)
-        assert std.sys.Fs.read_text("/argv")? == "git\n-C\n/repo dir/sub\nworktree\nadd\n$dest"
-        assert std.sys.Fs.read_text("/tries/2026-01-02-topic-2")? == "occupied"
+        assert ws.script(request)?.contains("git -C '/repo dir/sub' worktree add '/tries/2026-01-02-topic-3'")
+        assert !Files.exists("/tries/2026-01-02-topic-3")?
     }
 }
 
-test "workspace implicit worktree uses cwd without a git directory override" {
+test "implicit worktree uses cwd without a git directory override" {
     provide { WorkspaceFixture } {
         let ws = workspace_fixture()
-        let cwd = std.sys.cwd()?
-        Files.make_root(ws.root)?
-        Files.make_root(std.path.join(cwd, ".git"))?
-        let request = ws.worktree("", "topic")?
-        let dest = "/tries/2026-01-02-topic"
-        assert navigates(ws.perform(request)?, dest)
-        assert std.sys.Fs.read_text("/argv")? == "git\nworktree\nadd\n$dest"
+        std.sys.Fs.make_dir_all(std.path.join(std.sys.cwd()?, ".git"))?
+        assert ws.script(ws.worktree("", "topic")?)?.contains("git worktree add '/tries/2026-01-02-topic'")
     }
 }
 
-test "workspace worktree falls back to creation only for existing non-repositories" {
+test "worktree only falls back to creation for an existing non-repository" {
     provide { WorkspaceFixture } {
         let ws = workspace_fixture()
-        Files.make_root("/plain")?
-        Files.make_root("/tries/2026-01-02-topic")?
-        assert ws.perform(ws.worktree("/missing", "topic")?)? is .Failed(_)
-        assert ws.perform(ws.worktree("/plain", "../topic")?)? is .Failed(_)
-        let request = ws.worktree("/plain", "topic")?
-        assert navigates(ws.perform(request)?, "/tries/2026-01-02-topic-2")
-        assert Files.exists("/tries/2026-01-02-topic-2")?
-        assert !Files.exists("/argv")?
+        std.sys.Fs.make_dir_all("/plain")?
+        assert ws.worktree("/missing", "topic")? is .Invalid(_)
+        assert ws.worktree("/plain", "../topic")? is .Invalid(_)
+        assert ws.script(ws.worktree("/plain", "topic")?)?.contains("mkdir -m 700 '/tries/2026-01-02-topic'")
     }
 }

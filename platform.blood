@@ -1,22 +1,15 @@
 namespace tryblood
 
-// Keep OS-specific layouts (stat, dirent, termios, spawn actions) on the
+// Keep OS-specific layouts (stat, dirent, termios) on the
 // provider side. The application deals in paths, arguments and key events.
 pub service Files {
     fn exists(path: str) -> bool fails { std.sys.IoError }
     fn children(path: str) -> Vec<str> fails { std.sys.IoError }
     fn metadata(path: str, follow: bool) -> (std.sys.FileKind, u64) fails { std.sys.IoError }
-    fn make_root(path: str) fails { std.sys.IoError }
-    fn make_child(path: str) fails { std.sys.IoError }
-    fn unlink(path: str) fails { std.sys.IoError }
-    fn remove_tree(path: str) fails { std.sys.IoError }
-    fn touch(path: str) fails { std.sys.IoError }
-    fn rename_child(old: str, new: str) fails { std.sys.IoError }
 }
 
 pub service System {
     fn self_path() -> str fails { std.sys.IoError }
-    fn spawn(args: Vec<str>) -> bool fails { std.sys.IoError }
 }
 
 pub linear struct Console { pub fd: std.os.Fd, pub driver: Driver }

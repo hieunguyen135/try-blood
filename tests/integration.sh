@@ -18,7 +18,7 @@ for sh in bash zsh; do
         try --and-keys ENTER "two words" >/dev/null
         test "$PWD" = "$root/$(date +%F)-two-words"
         test "$(try list two | cat)" = "$(date +%F)-two-words"
-        test "$(try --version)" = "try 0.2.0"
+        test "$(try --version)" = "try 0.3.0"
         try --and-keys CTRL-R,new,ENTER two-words >/dev/null 2>&1
         test "$PWD" = "$root/$(date +%F)-new"
         cd "$HOME"
@@ -26,6 +26,8 @@ for sh in bash zsh; do
         test "$PWD" = "$HOME"
         test ! -e "$root/$(date +%F)-new"
         if try --and-keys ESC 2>/dev/null; then exit 1; fi
+        try exec new temporary >"$HOME/preview"
+        test ! -e "$root/$(date +%F)-temporary"
         try new temporary >"$HOME/out"
         test ! -s "$HOME/out"
         try remove temporary --and-keys YES,ENTER
@@ -37,10 +39,12 @@ done
 if command -v fish >/dev/null; then
     SHELL=fish fish --no-config -c '
         $bin init fish "$root" | source
+        try exec new fish >"$HOME/preview"; or exit 1
+        test ! -e "$root/"(date +%F)"-fish"; or exit 1
         try --and-keys ENTER fish >/dev/null; or exit 1
         test "$PWD" = "$root/"(date +%F)"-fish"; or exit 1
         try list fish | string match -q (date +%F)"-fish"; or exit 1
-        test (try --version) = "try 0.2.0"; or exit 1
+        test (try --version) = "try 0.3.0"; or exit 1
         cd "$HOME"
         try --and-keys CTRL-D,ENTER,YES,ENTER fish 2>/dev/null; or exit 1
         test "$PWD" = "$HOME"; or exit 1
@@ -53,75 +57,105 @@ for zone in Pacific/Auckland America/Los_Angeles; do
     script=$(TZ=$zone "$bin" exec --path "$root" clone https://example.org/user/repo.git)
     [[ $script == *"$today-user-repo"* ]]
 done
+# Nothing runs until the shell receives a successful script. Even listing,
+# cancellation and creation previews must leave a missing root absent.
+newroot="$tmp/channel"
+cli=("$bin" exec --path "$newroot")
+"$bin" --path "$newroot" >out
+[[ $(<out) == *'hooked into your shell'* && $(<out) == *'try init zsh'* ]]
+if "$bin" --path "$newroot" new demo >out; then exit 1; fi
+"${cli[@]}" list >out
+test ! -s out
+if "${cli[@]}" --and-keys ESC >out 2>/dev/null; then exit 1; fi
+test ! -s out
+"${cli[@]}" new demo >script
+[[ $(<script) == '# if you can read this'* && $(<script) == *'try init bash'* ]]
+test ! -e "$newroot"
+sh -n script
+bash script
+target="$newroot/$(date +%F)-demo"
+test -d "$target"
+touch -t 200001010000 "$target"
+"${cli[@]}" --and-keys ENTER >script
+test "$(stat -c %Y "$target")" = "$(date -d '2000-01-01' +%s)"
+"${cli[@]}" rename demo renamed >script
+test -d "$target"
+if "${cli[@]}" remove demo --and-keys NO,ENTER >out 2>/dev/null; then exit 1; fi
+test ! -s out
+if "$bin" --path "$newroot" remove demo --and-keys YES,ENTER >out; then exit 1; fi
+"${cli[@]}" remove demo --and-keys YES,ENTER >script
+[[ $(<script) == '# '* && $(<script) == *'rm -rf'* ]]
+"${cli[@]}" --and-keys CTRL-D,ENTER,YES,ENTER >script
+[[ $(<script) == *'rm -rf'* ]]
+test -d "$target"
+"${cli[@]}" remove demo --and-keys YES,ENTER --script-fd=7 7>script >out
+test ! -s out
+test -d "$target"
+bash script
+test ! -e "$target"
+echo 'unhooked operations are read-only, including confirmed removal'
+
+# Shell data and script channels cannot be confused, even by hostile names.
+mkdir "$newroot/touch BAD"
+"${cli[@]}" list --script-fd=7 7>script >out
+test ! -s script
+test "$(cat out)" = 'touch BAD'
+# shellcheck disable=SC1090
+source <("$bin" init bash "$newroot")
+try list >out
+test ! -e BAD
+try remove 'touch BAD' --and-keys YES,ENTER
+if try new blocked --script-fd=7 7>script 2>/dev/null; then exit 1; fi
+test ! -e "$newroot/$(date +%F)-blocked"
+mkdir -p "$tmp/target" "$newroot/tree/sub"
+touch "$tmp/target/safe"
+ln -s "$tmp/target" "$newroot/link"
+ln -s "$tmp/target" "$newroot/tree/sub/outside"
+try remove link --and-keys YES,ENTER
+test ! -L "$newroot/link"
+try remove tree --and-keys YES,ENTER
+test ! -e "$newroot/tree"
+test -f "$tmp/target/safe"
+mkdir "$newroot/a" "$newroot/b"
+"${cli[@]}" --and-keys CTRL-D,DOWN,CTRL-D,ENTER,YES,ENTER >script
+rmdir "$newroot/b"
+if bash script; then exit 1; fi
+test -d "$newroot/a"
+try new demo
+if try new demo 2>err; then exit 1; fi
+cd "$tmp"
+try rename demo renamed
+test "$PWD" = "$newroot/$(date +%F)-renamed"
+cd "$tmp"
+mkdir "$newroot/2000-01-01-renamed"
+if try remove renamed --and-keys YES,ENTER 2>/dev/null; then exit 1; fi
+test -d "$newroot/2000-01-01-renamed"
+echo 'data isolation, collisions, preflight, rename and symlinks OK'
+
 repo="$tmp/git source"
 git init -q "$repo"
 git -C "$repo" -c user.name=Test -c user.email=test@example.org commit --allow-empty -qm initial
-"$bin" --path "$root" clone "$repo" local >/dev/null
-test -d "$root/$(date +%F)-local/.git"
-"$bin" --path "$root" worktree "$repo" topic >/dev/null
-test -f "$root/$(date +%F)-topic/.git"
-(cd "$repo" && "$bin" --path "$root" . topic >/dev/null)
-test -f "$root/$(date +%F)-topic-2/.git"
-# exec must never execute the script itself.
-"$bin" exec --path "$root" --and-keys ENTER untouched > script
-test ! -e "$root/$(date +%F)-untouched"
-sh -n script
-if "$bin" exec --path "$root" clone "$repo" ../escape >/dev/null 2>&1; then exit 1; fi
-test ! -e bad
-echo 'local clone, worktrees and exec OK'
-
-# No protocol bytes on stdout. No informational output on the cd channel.
-newroot="$tmp/channel"
-cli=("$bin" --path "$newroot")
-"${cli[@]}" new demo --cd-fd=7 7>dest >out
-test ! -s out
-test "$(cat dest)" = "$newroot/$(date +%F)-demo"
-"${cli[@]}" list --cd-fd=7 7>dest >out
-test ! -s dest
-test "$(cat out)" = "$(date +%F)-demo"
-if "${cli[@]}" new blocked --cd-fd=7 7>&- 2>/dev/null; then exit 1; fi
-test ! -e "$newroot/$(date +%F)-blocked"
-"${cli[@]}" rename demo renamed --cd-fd=3 3>dest >out
-test ! -s out
-test "$(cat dest)" = "$newroot/$(date +%F)-renamed"
-if "${cli[@]}" remove renamed --and-keys no,ENTER --cd-fd=3 3>dest 2>/dev/null; then exit 1; fi
-test ! -s dest
-test -d "$newroot/$(date +%F)-renamed"
-mkdir -p "$newroot/2000-01-01-renamed"
-if "${cli[@]}" remove renamed --and-keys YES,ENTER 2>/dev/null; then exit 1; fi
-test -d "$newroot/2000-01-01-renamed"
-mkdir -p "$tmp/target"
-touch "$tmp/target/safe"
-ln -s "$tmp/target" "$newroot/link"
-"${cli[@]}" remove link --and-keys YES,ENTER
-test ! -L "$newroot/link"
-test -f "$tmp/target/safe"
-# Git is launched with an argv vector. It must not inherit the hook pipe.
+"${cli[@]}" clone "$repo" local >script
+test ! -e "$newroot/$(date +%F)-local"
+try clone "$repo" local >/dev/null
+test -d "$newroot/$(date +%F)-local/.git"
+"${cli[@]}" worktree "$repo" topic >script
+test ! -e "$newroot/$(date +%F)-topic"
+try worktree "$repo" topic >/dev/null
+test -f "$newroot/$(date +%F)-topic/.git"
+(cd "$repo" && try . topic >/dev/null)
+test -f "$newroot/$(date +%F)-topic-2/.git"
+if "${cli[@]}" clone "$repo" ../escape >/dev/null 2>&1; then exit 1; fi
+cd "$tmp"
 mkdir "$tmp/bin"
-cat > "$tmp/bin/git" <<'GIT'
-#!/bin/sh
-if (echo wrong >&3) 2>/dev/null; then exit 42; fi
-printf '%s\n' "Git output"
-exit 2
-GIT
+printf '%s\n' '#!/bin/sh' 'touch git-started' 'exit 42' >"$tmp/bin/git"
 chmod +x "$tmp/bin/git"
-if PATH="$tmp/bin:$PATH" "${cli[@]}" clone "$repo" --cd-fd=3 3>dest >out 2>err; then exit 1; fi
-test ! -s dest
-test "$(cat out)" = 'Git output'
-echo 'navigation FD, confirmation, symlinks and Git isolation OK'
-
-# Error paths must not corrupt the Blood allocator or report success.
-status=0
-"${cli[@]}" new renamed >out 2>err || status=$?
-test "$status" = 1
-test ! -s out
-[[ $(<err) == *"$newroot/$(date +%F)-renamed"* ]]
-mkdir -p "$newroot/tree/sub"
-ln -s "$tmp/target" "$newroot/tree/sub/outside"
-"${cli[@]}" remove tree --and-keys YES,ENTER
-test ! -e "$newroot/tree"
-test -f "$tmp/target/safe"
+PATH="$tmp/bin:$PATH" "${cli[@]}" clone "$repo" preview >script
+test ! -e git-started
+if PATH="$tmp/bin:$PATH" try clone "$repo" preview; then exit 1; fi
+test -e git-started
+test "$PWD" = "$tmp"
 for zone in Pacific/Kiritimati America/Los_Angeles; do
-    test "$(TZ=$zone "$bin" --path "$tmp/$zone" new dated)" = "$tmp/$zone/$(TZ=$zone date +%F)-dated"
+    (TZ=$zone try --path "$tmp/$zone" new dated && test "$PWD" = "$tmp/$zone/$(TZ=$zone date +%F)-dated")
 done
-echo 'creation conflict, nested symlink and local dates OK'
+echo 'shell-only Git, worktrees, failure propagation and local dates OK'

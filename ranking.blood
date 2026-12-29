@@ -7,6 +7,7 @@ pub struct Hit { pub index: u64, pub positions: Vec<u64>, pub score: f64 }
 
 pub fn scan(root: str) -> Vec<Entry> needs { Files } fails { std.sys.IoError } {
     let entries: Vec<Entry> = []
+    if !Files.exists(root)? { return entries }
     for child in Files.children(root)? {
         if child.starts_with(".") { continue }
         let path = std.path.join(root, child)

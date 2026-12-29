@@ -1,7 +1,7 @@
 namespace tryblood
 
 pub struct Options {
-    pub cd_fd: i32 = -1
+    pub script_fd: i32 = -1
     pub root: str = ""
     pub args: Vec<str> = []
     pub keys: Option<str> = .None
@@ -29,19 +29,25 @@ pub fn options(args: Vec<str>) -> Options {
             opts.help = true
         } else if arg == "--and-exit" {
             opts.snapshot = true
+        } else if arg == "--no-expand-tokens" {
+            // Token expansion is never enabled.
+            continue
         } else if arg == "--no-colors" {
             opts.color = false
         } else if arg.starts_with("--cd-fd=") || arg == "--cd-fd" {
-            let number = if arg == "--cd-fd" {
+            opts.error = "Old try hook. Reload your shell or run source <(command try init zsh)."
+            return opts
+        } else if arg.starts_with("--script-fd=") || arg == "--script-fd" {
+            let number = if arg == "--script-fd" {
                 i += 1
                 args.get(i - 1) ?? ""
-            } else { arg[8..arg.len()].clone() }
+            } else { arg[12..arg.len()].clone() }
             let fd = std.num.parse_u64(number) ?? 0
-            if opts.cd_fd >= 0 || fd < 3 || fd > 2147483647 {
-                opts.error = "Expected one --cd-fd=N with N >= 3"
+            if opts.script_fd >= 0 || fd < 3 || fd > 2147483647 {
+                opts.error = "Expected one --script-fd=N with N >= 3"
                 return opts
             }
-            opts.cd_fd = fd.to_i32()
+            opts.script_fd = fd.to_i32()
         } else if arg == "--path" || arg == "--and-keys" {
             if i == args.len() {
                 opts.error = "$arg requires a value"

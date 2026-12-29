@@ -1,15 +1,25 @@
 namespace tryblood
 
-priv const VERSION: str = "0.2.0"
-priv const HEADER: str = "# if you can read this, you didn't launch try from an alias. run try --help.\n"
+priv const VERSION: str = "0.3.0"
+priv const HEADER: str = "# if you can read this, nothing has run. Activate try in your shell, then retry:\n# Zsh: source <(command try init zsh)   Bash: source <(command try init bash)\n# Fish: command try init fish | source\n"
+
+priv fn activation_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(r#"try needs to be hooked into your shell. Run the line for your shell:
+
+  Zsh    source <(command try init zsh)
+  Bash   source <(command try init bash)
+  Fish   command try init fish | source
+
+Add the same line to your shell config to keep it active. Then run try to search your workspaces.
+To preview a script without executing it, use command try exec [command].
+"#)?
+}
 
 priv fn help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("try v$VERSION - ephemeral workspace manager\n\n")?
-    std.sys.Stdio.write_out(r#"Shell setup (optional):
-  source <(try init bash)    # or zsh
-  try init fish | source
-
-Commands:
+    activation_help()?
+    std.sys.Stdio.write_out(r#"
+Commands after activation:
   try [query|url]           Pick a workspace, create one, or clone a URL
   try cd [query]            Open the picker explicitly
   try list [query]          Print matching directory names in ranked order
@@ -18,13 +28,14 @@ Commands:
   try worktree [repo] <name>  Add a Git worktree (also: try . <name>)
   try rename <old> <new>    Rename an exact name or unique dated suffix
   try remove <name>         Confirm removal by typing YES
+
+Binary interface (use command try to bypass the hook):
   try init [shell] [path]   Print the Bash, Zsh or Fish hook
-  try exec [command]        Print a legacy shell script without executing it
+  try exec [command]        Print a script for the shell; never execute it
 
 Options:
   --path DIR                Override ~/src/tries
   --no-colors               Disable styling (or set NO_COLOR)
-  --cd-fd=N                 Write navigation only to this open descriptor
   -h, --help                Show help
   -v, --version             Show version
 "#)?
@@ -62,7 +73,7 @@ priv fn request(opts: Options, ws: Workspace, home: str, now: u64) -> Request
         let repo = if explicit { first.clone() } else if first == "worktree" && cmd != "worktree" { cmd.clone() } else { "" }
         let name = if repo.is_empty() { first.clone() } else { second.clone() }
         if name.is_empty() || args.len() > 3 { return .Invalid("Usage: try worktree [repo] <name>") }
-        let dir = if repo.is_empty() { "" } else { absolute(repo, home)? }
+        let dir = if repo.is_empty() || (explicit && repo == "dir") { "" } else { absolute(repo, home)? }
         return ws.worktree(dir, name)?
     }
     let start: u64 = if cmd == "cd" { 1 } else { 0 }
@@ -70,39 +81,30 @@ priv fn request(opts: Options, ws: Workspace, home: str, now: u64) -> Request
     from_picker(select_workspace(opts, query, ws.date, now)?)
 }
 
-priv fn finish(outcome: Outcome, fd: i32) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    match outcome {
-        .Done => 0,
-        .Navigate(path) => {
-            navigate(path, fd)?
-            0
-        }
-        .Cancelled => {
-            std.sys.Stdio.eprintln("Cancelled.")
-            1
-        }
-        .Failed(message) => {
-            std.sys.Stdio.eprintln("try: $message")
-            1
-        }
-    }
+priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("try: $message")
+    1
 }
 
 priv fn run() -> u8
     needs { std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Env, std.sys.Clock, System, std.sys.Stdio, TerminalHost, Files }
     fails { std.sys.IoError } {
     let opts = options(std.os.args())
-    let fd = opts.cd_fd
-    if !opts.error.is_empty() { return finish(.Failed(opts.error.clone()), fd)? }
+    let fd = opts.script_fd
+    if !opts.error.is_empty() { return error(opts.error) }
     if opts.help { help()?; return 0 }
     if opts.version { std.sys.Stdio.write_out("try $VERSION\n")?; return 0 }
-    if fd >= 0 && !prepare_fd(fd) { return finish(.Failed("--cd-fd must be open and writable"), fd)? }
-    let legacy = (opts.args.get(0) ?? "") == "exec"
-    if legacy { opts.args = legacy_args(opts.args)? }
+    if fd >= 0 && !prepare_fd(fd) { return error("--script-fd must be open and writable") }
+    let mode = opts.args.get(0) ?? ""
+    if mode != "exec" && mode != "init" {
+        activation_help()?
+        return if mode.is_empty() { 0 } else { 1 }
+    }
+    if mode == "exec" { opts.args = opts.args.slice(1, opts.args.len()) }
     let cmd = opts.args.get(0) ?? ""
     let home = std.sys.Env.var("HOME") ?? ""
     let shell = std.sys.Env.var("SHELL") ?? ""
-    if cmd == "init" {
+    if mode == "init" {
         let arg = opts.args.get(1) ?? ""
         let named = arg == "bash" || arg == "zsh" || arg == "fish"
         if named { shell = arg.clone() }
@@ -111,18 +113,17 @@ priv fn run() -> u8
     }
     if opts.root.is_empty() && !home.is_empty() { opts.root = "$home/src/tries" }
     if opts.root.is_empty() || (home.is_empty() && opts.root.starts_with("~")) {
-        return finish(.Failed("Set HOME or specify --path DIR."), fd)?
+        return error("Set HOME or specify --path DIR.")
     }
     opts.root = absolute(opts.root, home)?
-    if !operand(opts.root) { return finish(.Failed("Invalid workspace root"), fd)? }
-    if cmd == "init" {
+    if !operand(opts.root) { return error("Invalid workspace root") }
+    if mode == "init" {
         let wrapper = init_script(System.self_path()?, opts.root, shell.ends_with("fish"))
-        if wrapper.is_empty() { return finish(.Failed("Invalid executable path"), fd)? }
+        if wrapper.is_empty() { return error("Invalid executable path") }
         std.sys.Stdio.write_out("$wrapper\n")?
         return 0
     }
     opts.color = opts.color && std.sys.Env.var("NO_COLOR").is_none()
-    Files.make_root(opts.root)?
     let stamp = std.sys.Clock.wall()
     let now = std.num.max(stamp.ns, 0).to_u64() / 1_000_000_000
     if cmd == "list" {
@@ -137,15 +138,12 @@ priv fn run() -> u8
     let date = std.time.format_date((std.time.local(stamp) ?? std.time.utc(stamp)).date)
     let ws = Workspace { root: opts.root.clone(), date }
     let action = request(opts, ws, home, now)?
-    if legacy {
-        if action is .Cancel { return finish(.Cancelled, fd)? }
-        if action is .Invalid(msg) { return finish(.Failed(msg.clone()), fd)? }
-        let script = ws.script(action)?
-        if script.is_empty() { return finish(.Failed("Invalid workspace name or repository"), fd)? }
-        std.sys.Stdio.write_out("$HEADER$script")?
-        return 0
-    }
-    finish(ws.perform(action)?, fd)?
+    if action is .Cancel { std.sys.Stdio.eprintln("Cancelled."); return 1 }
+    if action is .Invalid(msg) { return error(msg) }
+    let script = ws.script(action)?
+    if script.is_empty() { return error("Invalid workspace name or repository") }
+    emit("$HEADER$script", fd)?
+    0
 }
 
 pub fn main() -> u8 {

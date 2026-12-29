@@ -15,26 +15,10 @@ pub layer Files.Native: Files needs { std.sys.Fs } {
         (stat.kind, std.num.max(stat.modified.ns, 0).to_u64() / 1_000_000_000)
     }
 
-    fn make_root(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
-    fn make_child(path: str) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, 448)? }
-    fn unlink(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
-    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
-    fn touch(path: str) fails { std.sys.IoError } { std.sys.Fs.set_times(path, .Now, .Now)? }
-    fn rename_child(old: str, new: str) fails { std.sys.IoError } { std.sys.Fs.rename(old, new)? }
 }
 
 pub layer System.Native: System needs { std.sys.Process } {
     fn self_path() -> str fails { std.sys.IoError } { std.sys.Process.self_path()? }
-    fn spawn(args: Vec<str>) -> bool fails { std.sys.IoError } {
-        let cmd = std.sys.argv_command(args)
-        cmd.stdout = .Inherit
-        cmd.stderr = .Inherit
-        let result = std.sys.Process.run_status(cmd)?
-        if result.status is .Code { code } {
-            if code == 0 { return true }
-        }
-        false
-    }
 }
 
 pub linear struct Driver {
