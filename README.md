@@ -2,9 +2,7 @@
 
 An inline fuzzy picker for short-lived project directories, based on [tobi/try-cli](https://github.com/tobi/try-cli/tree/1a0bc44). Like [tobi/try](https://github.com/tobi/try), the binary **prints shell scripts**. It can read your workspaces and run the picker, but it never creates, touches, renames, deletes or clones a workspace itself. Only the activated shell executes the suggested actions.
 
-
-
-![Search results with dated workspaces, highlighted matches and a create row](docs/picker.png)
+https://github.com/user-attachments/assets/06daf97b-3cb0-4131-b103-01d3747999b2
 
 ## Get started
 
@@ -51,6 +49,8 @@ Search prioritizes an exact project name, then prefixes, word starts, substrings
 Clones use `YYYY-MM-DD-owner-repo` or `YYYY-MM-DD-name`. Local paths work with `clone`. Worktrees get a numeric suffix on collision. Outside a Git repository `try . feature` creates a plain dated directory. `try ./repo worktree feature` is also supported.
 
 ## Picker
+
+![Search results with dated workspaces, highlighted matches and a create row](docs/picker.png)
 
 The header shows your query and result count. The name column is followed by creation date (from the directory name) and time since last use. On narrow screens the date stays with the name. **Tab** jumps between the matches and the green creation row without submitting. **Page Up/Down** move a screen at a time.
 
