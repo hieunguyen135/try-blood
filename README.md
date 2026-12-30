@@ -4,10 +4,6 @@ An inline fuzzy picker for short-lived project directories, based on [tobi/try-c
 
 
 
-<video src="https://github.com/user-attachments/assets/06daf97b-3cb0-4131-b103-01d3747999b2" autoplay></video>
-
-
-
 ![Search results with dated workspaces, highlighted matches and a create row](docs/picker.png)
 
 ## Get started
