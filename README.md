@@ -2,6 +2,12 @@
 
 An inline fuzzy picker for short-lived project directories, based on [tobi/try-cli](https://github.com/tobi/try-cli/tree/1a0bc44). Like [tobi/try](https://github.com/tobi/try), the binary **prints shell scripts**. It can read your workspaces and run the picker, but it never creates, touches, renames, deletes or clones a workspace itself. Only the activated shell executes the suggested actions.
 
+
+
+<video src="https://github.com/user-attachments/assets/06daf97b-3cb0-4131-b103-01d3747999b2" autoplay></video>
+
+
+
 ![Search results with dated workspaces, highlighted matches and a create row](docs/picker.png)
 
 ## Get started
