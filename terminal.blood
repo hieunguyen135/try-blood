@@ -114,6 +114,8 @@ priv fn interact(mut s: Session, opts: Options) -> Action needs { std.sys.Fs, Te
         if dirty || cols != width || rows != height {
             cols = width
             rows = height
+            // Persist a resized viewport before the next navigation key.
+            if !in_dialog(s.state) { s.state.offset = first_visible(s.state, list_height(rows), s.hits.len()) }
             std.sys.Fs.write_all(console.fd, inline_frame(frame(s, opts, cols, rows), rows))?
             dirty = false
         }

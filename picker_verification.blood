@@ -228,3 +228,30 @@ test "page movement clamps to matches and tab toggles creation without submissio
         }
     }
 }
+
+test "scroll at either edge with one result of lookahead and no drift" {
+    for total in 1..34 {
+        for height in 1..18 {
+            let offset: u64 = 0
+            for step in 0..total {
+                let old = offset
+                offset = window_start(step, old, height, total)
+                assert offset == old || offset == old + 1
+                assert offset <= step && step < offset + height
+                assert offset <= total.saturating_sub(height)
+                if height >= 3 && step + 1 < total { assert step + 1 < offset + height }
+                assert window_start(step, offset, height, total) == offset
+            }
+            assert offset == total.saturating_sub(height)
+            for step in 0..total {
+                let selected = total - 1 - step
+                let old = offset
+                offset = window_start(selected, old, height, total)
+                assert offset == old || offset + 1 == old
+                assert offset <= selected && selected < offset + height
+                if height >= 3 && selected > 0 { assert offset < selected }
+            }
+            assert offset == 0
+        }
+    }
+}

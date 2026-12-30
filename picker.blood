@@ -101,10 +101,22 @@ priv fn list_height(rows: u64) -> u64 {
     if rows >= 6 { rows - 4 } else if rows >= 4 { rows - 2 } else { std.num.max(rows.saturating_sub(1), 1) }
 }
 
-priv fn first_visible(state: Picker, height: u64) -> u64 {
-    if state.selected < state.offset { return state.selected }
-    if state.selected >= state.offset + height { return state.selected + 1 - height }
-    state.offset
+// Keep a row of context in each direction until we hit a real boundary.
+// One- and two-row windows have no space for both margins.
+priv fn window_start(selected: u64, offset: u64, height: u64, total: u64) -> u64 {
+    let margin: u64 = if height >= 3 { 1 } else { 0 }
+    let earliest = (selected + 1 + margin).saturating_sub(height)
+    let latest = selected.saturating_sub(margin)
+    std.num.min(std.num.clamp(offset, earliest, latest), total.saturating_sub(height))
+}
+
+priv fn item_count(query: str, matches: u64, marking: bool) -> u64 {
+    if marking || query.trim().is_empty() { matches } else { matches + 1 }
+}
+
+priv fn first_visible(state: Picker, height: u64, matches: u64) -> u64 {
+    let total = item_count(state.query, matches, state.mode is .Marking(_))
+    window_start(state.selected, state.offset, height, total)
 }
 
 priv fn resume(mut state: Picker, move mode: Mode) -> Action {
@@ -129,7 +141,7 @@ priv fn browse(mut state: Picker, move marks: Set<str>, entries: Vec<Entry>, hit
     let i = state.selected
     let marking = marks.len() > 0
     let height = list_height(rows)
-    let last = if marking || state.query.trim().is_empty() { hits.len().saturating_sub(1) } else { hits.len() }
+    let last = item_count(state.query, hits.len(), marking).saturating_sub(1)
     if key == "ESC" || key == "CTRL-C" {
         if !marking { return .Cancel }
         return resume(mut state, .Browse)
@@ -174,7 +186,8 @@ priv fn browse(mut state: Picker, move marks: Set<str>, entries: Vec<Entry>, hit
         state.cursor = edit_field(mut state.query, state.cursor, key)
         if state.query.len() != before { state.selected = 0 }
     }
-    state.offset = first_visible(state, height)
+    let total = item_count(state.query, hits.len(), !marks.is_empty())
+    state.offset = window_start(state.selected, state.offset, height, total)
     resume(mut state, marks_mode(move marks))
 }
 

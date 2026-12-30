@@ -205,8 +205,7 @@ pub fn render(state: Picker, entries: Vec<Entry>, hits: Vec<Hit>, now: u64, cols
     let rule = paint(std.text.repeat("─", width), "38;5;240", color)
     if rows >= 6 { lines.push(rule.clone()) }
     let height = list_height(rows)
-    let total = if state.mode is .Marking(_) || state.query.trim().is_empty() { hits.len() } else { hits.len() + 1 }
-    let first = std.num.min(first_visible(state, height), total.saturating_sub(height))
+    let first = first_visible(state, height, hits.len())
     for i in first..first + height {
         let selected = i == state.selected
         if i < hits.len() {

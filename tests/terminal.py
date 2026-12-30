@@ -2,6 +2,7 @@
 import errno
 import os
 import pty
+import re
 import select
 import signal
 import subprocess
@@ -28,7 +29,12 @@ def exercise(binary, path, event):
         try:
             os.execv(binary, args)
         except OSError as exc:
-            if exc.errno != errno.ENOEXEC or not binary.endswith('.com'):
+            if exc.errno != errno.ENOEXEC:
+                raise
+            # Installed APEs need not have a .com suffix.
+            with open(binary, 'rb') as program:
+                magic = program.read(8)
+            if magic != b"MZqFpD='":
                 raise
             # Match the shell fallback on Unix without an APE binfmt handler.
             os.execv('/bin/sh', ['/bin/sh', *args])
@@ -45,7 +51,28 @@ def exercise(binary, path, event):
     try:
         until(b'cancel')
         assert b'\x1b[?25l' in seen
-        if event in ('select', 'direct'):
+        if event == 'scroll':
+            # 11 terminal rows - 1 context - 4 chrome = 6 result rows.
+            def check_window(first, selected, height=6):
+                body = seen.split(b'\x1b[J')[-1]
+                plain = re.sub(rb'\x1b\[[0-9;]*m', b'', body).decode()
+                assert re.findall(r'item(\d+)', plain) == [f'{i:02}' for i in range(first, first + height)], plain
+                assert f'›   item{selected:02}' in plain, plain
+
+            termios.tcsetwinsize(slave, (11, 72))
+            until(b'cancel')
+            check_window(1, 1)
+            for n in range(2, 12):
+                os.write(master, b'\x1b[B')
+                until(b'cancel')
+                check_window(max(1, min(n - 4, 5)), min(n, 10))
+            for n in range(9, 0, -1):
+                os.write(master, b'\x1b[A')
+                until(b'cancel')
+                check_window(max(1, min(n - 1, 5)), n)
+            os.write(master, b'\x1b')
+            until(b'\x1b[?25h')
+        elif event in ('select', 'direct'):
             termios.tcsetwinsize(slave, (13, 72))
             until(b'cancel')
             # Pasted control keys must not trigger a destructive action.
@@ -108,7 +135,13 @@ with tempfile.TemporaryDirectory() as root:
     for case in ('select', 'direct', b'\x1b', b'\x03', signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
         os.utime(root + '/older', (10, 10))
         exercise(sys.argv[1], root, case)
-    print('Inline PTY: resize, arrows, Esc, Ctrl-C, TERM, INT, HUP and QUIT OK')
+    with tempfile.TemporaryDirectory() as catalog:
+        for i in range(1, 11):
+            name = f'{catalog}/item{i:02}'
+            os.mkdir(name)
+            os.utime(name, (100 - i, 100 - i))
+        exercise(sys.argv[1], catalog, 'scroll')
+    print('Inline PTY: edge scrolling, resize, arrows, Esc, Ctrl-C, TERM, INT, HUP and QUIT OK')
 
 # stdout color, non-interactive activation and redirected snapshot policy.
 # Use a tty for stdout/stderr but *not* a controlling terminal: setup must
